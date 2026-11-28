@@ -16,21 +16,19 @@ use crate::ResultAny;
 
 pub struct D2DRenderer {
     render_target: ID2D1HwndRenderTarget,
-    bitmap: ID2D1Bitmap,
+    /// The spectrogram at the target's pixel size, drawn without scaling.
+    bitmap: Option<(ID2D1Bitmap, u32, u32)>,
     dwrite_factory: IDWriteFactory,
     text_format: IDWriteTextFormat,
     white_brush: ID2D1SolidColorBrush,
     shadow_brush: ID2D1SolidColorBrush,
-    staging: Vec<u8>,
-    fft_size: usize,
-    time_frames: usize,
 }
 
 unsafe impl Send for D2DRenderer {}
 unsafe impl Sync for D2DRenderer {}
 
 impl D2DRenderer {
-    pub fn new(hwnd: HWND, fft_size: usize, time_frames: usize) -> ResultAny<Self> {
+    pub fn new(hwnd: HWND) -> ResultAny<Self> {
         unsafe {
             let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
 
@@ -50,20 +48,6 @@ impl D2DRenderer {
 
             let render_target = factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)?;
             render_target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-
-            let bitmap_props = D2D1_BITMAP_PROPERTIES {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
-                },
-                dpiX: 96.0,
-                dpiY: 96.0,
-            };
-            let bmp_size = D2D_SIZE_U {
-                width: (fft_size / 2) as u32,
-                height: time_frames as u32,
-            };
-            let bitmap = render_target.CreateBitmap(bmp_size, None, 0, &bitmap_props)?;
 
             let white_brush = render_target.CreateSolidColorBrush(
                 &D2D1_COLOR_F {
@@ -97,14 +81,11 @@ impl D2DRenderer {
 
             Ok(Self {
                 render_target,
-                bitmap,
+                bitmap: None,
                 dwrite_factory,
                 text_format,
                 white_brush,
                 shadow_brush,
-                staging: vec![0u8; (fft_size / 2) * time_frames * 4],
-                fft_size,
-                time_frames,
             })
         }
     }
@@ -117,68 +98,56 @@ impl D2DRenderer {
         Ok(())
     }
 
-    /// Copy ring buffer into linear staging buffer (call while holding lock).
-    pub fn stage_image(&mut self, image_data: &[u8], ring_head: usize) {
-        let w = self.fft_size / 2;
-        let row_bytes = w * 4;
-        let part1_rows = self.time_frames - ring_head;
-        let part1_bytes = part1_rows * row_bytes;
-        let part2_bytes = ring_head * row_bytes;
-        self.staging[..part1_bytes].copy_from_slice(
-            &image_data[ring_head * row_bytes..ring_head * row_bytes + part1_bytes],
-        );
-        if part2_bytes > 0 {
-            self.staging[part1_bytes..part1_bytes + part2_bytes]
-                .copy_from_slice(&image_data[..part2_bytes]);
-        }
+    pub fn pixel_size(&self) -> (u32, u32) {
+        let size = unsafe { self.render_target.GetPixelSize() };
+        (size.width, size.height)
     }
 
-    /// Render from staging buffer (call WITHOUT holding lock).
-    pub fn paint(
-        &self,
-        db: usize,
-        mouse_in_client: bool,
-        text: &str,
-        mouse_x: f32,
-        mouse_y: f32,
-    ) -> ResultAny {
+    /// Uploads a BGRA image the size of the target.
+    pub fn upload(&mut self, pixels: &[u8], width: u32, height: u32) -> ResultAny {
         unsafe {
-            let w = self.fft_size / 2;
-            let pitch = w as u32 * 4;
+            if !matches!(self.bitmap, Some((_, w, h)) if w == width && h == height) {
+                let mut dpi_x = 0.0f32;
+                let mut dpi_y = 0.0f32;
+                self.render_target.GetDpi(&mut dpi_x, &mut dpi_y);
+                let props = D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                    },
+                    dpiX: dpi_x,
+                    dpiY: dpi_y,
+                };
+                let size = D2D_SIZE_U { width, height };
+                let bitmap = self.render_target.CreateBitmap(size, None, 0, &props)?;
+                self.bitmap = Some((bitmap, width, height));
+            }
+            let (bitmap, _, _) = self.bitmap.as_ref().unwrap();
+            bitmap.CopyFromMemory(None, pixels.as_ptr() as *const c_void, width * 4)?;
+        }
+        Ok(())
+    }
 
-            let rect = D2D_RECT_U {
-                left: 0,
-                top: 0,
-                right: w as u32,
-                bottom: self.time_frames as u32,
-            };
-            self.bitmap.CopyFromMemory(
-                Some(&rect),
-                self.staging.as_ptr() as *const c_void,
-                pitch,
-            )?;
-
+    pub fn paint(&self, mouse_in_client: bool, text: &str, mouse_x: f32, mouse_y: f32) -> ResultAny {
+        unsafe {
             self.render_target.BeginDraw();
 
-            let rt_size = self.render_target.GetSize();
-
-            self.render_target.DrawBitmap(
-                &self.bitmap,
-                Some(&D2D_RECT_F {
-                    left: 0.0,
-                    top: 0.0,
-                    right: rt_size.width,
-                    bottom: rt_size.height,
-                }),
-                1.0,
-                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                Some(&D2D_RECT_F {
-                    left: 0.0,
-                    top: 0.0,
-                    right: db as f32,
-                    bottom: self.time_frames as f32,
-                }),
-            );
+            if let Some((bitmap, _, _)) = &self.bitmap {
+                // Same DPI as the target, so this is one texel per pixel.
+                let size = bitmap.GetSize();
+                self.render_target.DrawBitmap(
+                    bitmap,
+                    Some(&D2D_RECT_F {
+                        left: 0.0,
+                        top: 0.0,
+                        right: size.width,
+                        bottom: size.height,
+                    }),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    None,
+                );
+            }
 
             if mouse_in_client {
                 // Convert physical pixel coords to DIPs for D2D
@@ -193,7 +162,7 @@ impl D2DRenderer {
                     &wide_text,
                     &self.text_format,
                     400.0,
-                    50.0,
+                    60.0,
                 );
                 if let Ok(layout) = text_layout {
                     // Shadow

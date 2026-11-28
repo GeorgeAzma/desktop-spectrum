@@ -1,9 +1,7 @@
 // #![windows_subsystem = "windows"]
 #![allow(dead_code)]
 pub use color_eyre::eyre::eyre;
-use rustfft::{Fft, FftPlanner, num_complex::Complex};
 use std::{
-    f32::consts::PI,
     ffi::c_void,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -24,83 +22,27 @@ use windows::Win32::{
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
+mod raster;
 mod renderer;
+mod spectrum;
 mod window;
 
+use raster::{DB_MAX, DB_MIN, RING, Raster};
 use renderer::D2DRenderer;
+use spectrum::{Analyzer, FFT_SIZE, HOP_SIZE, MAX_HZ, Point};
 use window::Window;
 
 pub type ResultAny<T = ()> = color_eyre::Result<T>;
 
-const FFT_SIZE: usize = 8192;
-const HOP_SIZE: usize = FFT_SIZE / 4;
-const TIME_FRAMES: usize = 256;
-const MAX_HZ: f32 = 5000.0;
 const UI_FPS: u32 = 360;
 const WM_FFT_READY: u32 = WM_APP + 1;
+/// How far from the cursor, in pixels, the readout looks for a line.
+const SNAP_PX: f32 = 10.0;
+/// Lines dimmer than this are too faint to be what the cursor points at.
+const SNAP_DB: f32 = DB_MIN + 0.35 * (DB_MAX - DB_MIN);
 
-/// Number of FFT bins to display, clamped to MAX_HZ.
-fn display_bins(sample_rate: u32) -> usize {
-    let bins = (MAX_HZ * FFT_SIZE as f32 / sample_rate as f32).ceil() as usize;
-    bins.min(FFT_SIZE / 2)
-}
-
-fn cola_normalization(window: &[f32], hop_size: usize) -> Vec<f32> {
-    let n = window.len();
-    let mut norm = vec![0.0f32; n];
-    let num_overlaps = (n + hop_size - 1) / hop_size;
-    for k in 0..num_overlaps {
-        let offset = k * hop_size;
-        for i in 0..n {
-            let j = (i + offset) % n;
-            norm[i] += window[j] * window[j];
-        }
-    }
-
-    norm
-}
-
-/// For windows that satisfy COLA (like Hann with hop = N/4),
-/// the normalization is a constant. This returns that scalar.
-fn cola_normalization_scalar(window: &[f32], hop_size: usize) -> f32 {
-    let norm = cola_normalization(window, hop_size);
-    norm.iter().sum::<f32>() / norm.len() as f32
-}
-
-fn sample_to_color(magnitude: f32) -> [u8; 4] {
-    let magnitude = magnitude / FFT_SIZE as f32;
-    let log_val = 20.0 * (magnitude + 1e-10).log10();
-
-    let vmin = -100.0;
-    let vmax = -30.0;
-    let x = ((log_val - vmin) / (vmax - vmin)).clamp(0.0, 1.0);
-    let x = x * x;
-
-    let r = 1.0 * x + 2.0 * x * x - 2.0 * x * x * x;
-    let g = 0.2 * x + 0.1 * x * x + 0.7 * x * x * x;
-    let b = 3.8 * x - 8.9 * x * x + 5.8 * x * x * x;
-
-    let r = (r.clamp(0.0, 1.0) * 255.0) as u8;
-    let g = (g.clamp(0.0, 1.0) * 255.0) as u8;
-    let b = (b.clamp(0.0, 1.0) * 255.0) as u8;
-
-    [b, g, r, 255]
-}
-
-fn stft(buffer: &[f32], window: &[f32], fft: &Arc<dyn Fft<f32>>) -> Vec<Complex<f32>> {
-    assert_eq!(buffer.len(), window.len());
-    let mut windowed: Vec<Complex<f32>> = buffer
-        .iter()
-        .zip(window.iter())
-        .map(|(&b, &w)| Complex::new(b * w, 0.0))
-        .collect();
-
-    fft.process(&mut windowed);
-
-    return windowed;
-}
-
-fn hz_to_note(freq: f32) -> String {
+/// Nearest note, with how far off it is in cents when `cents` is set.
+fn hz_to_note(freq: f32, cents: bool) -> String {
     let n = (12.0 * (freq.max(1.0) / 440.0).log2() + 69.0).max(0.0);
     let n_int = n.round() as i32;
 
@@ -109,18 +51,43 @@ fn hz_to_note(freq: f32) -> String {
     ][(n_int % 12) as usize];
     let octave = n_int / 12 - 1;
 
-    format!("{note_name}{octave}")
+    let off = ((n - n_int as f32) * 100.0).round() as i32;
+    if cents && off != 0 {
+        format!("{note_name}{octave} {off:+}¢")
+    } else {
+        format!("{note_name}{octave}")
+    }
 }
 
-/// Returns: new magnitude column
-fn process(buffer: &[f32], window: &[f32], fft: &Arc<dyn Fft<f32>>) -> Vec<f32> {
-    assert_eq!(buffer.len(), FFT_SIZE);
-    let windowed = stft(buffer, window, fft);
-    windowed
-        .iter()
-        .take(FFT_SIZE / 2) // Use only positive frequencies (DC to Nyquist)
-        .map(|x| x.norm())
-        .collect()
+/// What the cursor points at: the exact frequency of a line near it, or the
+/// frequency under it when there is none.
+fn readout(ws: &WindowState, app: &AppState, mx: i32, my: i32, width: u32) -> String {
+    let row = ws.raster.row_at(my as f32);
+    let cursor_hz = (mx as f32 + 0.5) / width as f32 * MAX_HZ;
+    let radius = SNAP_PX * MAX_HZ / width as f32;
+    let line = raster::line_near(
+        &app.frames,
+        app.frame_count,
+        row,
+        cursor_hz,
+        radius,
+        app.sample_rate,
+    )
+    .filter(|&(_, db)| db >= SNAP_DB);
+
+    let (text, db) = match line {
+        Some((hz, db)) => (format!("{hz:.1} Hz • {}", hz_to_note(hz, true)), db),
+        None => (
+            format!("{cursor_hz:.0} Hz • {}", hz_to_note(cursor_hz, false)),
+            ws.raster.db_at(row, mx.max(0) as usize),
+        ),
+    };
+    if app.is_paused && db.is_finite() {
+        format!("{text}
+{db:.1} dB")
+    } else {
+        text
+    }
 }
 
 unsafe extern "system" fn window_proc(
@@ -142,81 +109,42 @@ unsafe extern "system" fn window_proc(
             let ws_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
             if !ws_ptr.is_null() {
                 let ws = unsafe { &mut *ws_ptr };
+                let (width, height) = ws.renderer.pixel_size();
 
-                // Snapshot shared state under the lock, then drop it before rendering.
-                let snapshot = {
+                let (mouse_in_client, text, mx, my) = {
                     let guard = ws.state.lock().unwrap();
-                    let mut window_rect = RECT::default();
-                    unsafe { GetWindowRect(hwnd, &mut window_rect).ok() };
-                    let width = window_rect.right - window_rect.left;
-                    let height = window_rect.bottom - window_rect.top;
+                    ws.raster.sync(
+                        &guard.frames,
+                        guard.frame_count,
+                        width as usize,
+                        height as usize,
+                    );
 
                     let mut screen_cursor = POINT::default();
                     unsafe { GetPhysicalCursorPos(&mut screen_cursor).ok() };
                     let mut window_rect = RECT::default();
                     unsafe { GetWindowRect(hwnd, &mut window_rect).ok() };
-                    let mut cursor = POINT::default();
-                    cursor.x = screen_cursor.x - window_rect.left;
-                    cursor.y = screen_cursor.y - window_rect.top;
-
+                    let cx = screen_cursor.x - window_rect.left;
+                    let cy = screen_cursor.y - window_rect.top;
                     let mouse_in_client =
-                        cursor.x >= 0 && cursor.x < width && cursor.y >= 0 && cursor.y < height;
+                        cx >= 0 && cx < width as i32 && cy >= 0 && cy < height as i32;
 
-                    let display_bins = display_bins(guard.sample_rate);
-                    let ring_head = guard.ring_head;
-
-                    let text = if mouse_in_client {
-                        let bitmap_x = ((guard.mouse_x as f32 / width as f32) * display_bins as f32)
-                            .floor() as usize;
-
-                        let visual_y = ((guard.mouse_y as f32 / height as f32) * TIME_FRAMES as f32)
-                            .floor() as usize;
-                        let buffer_y = (ring_head + visual_y) % TIME_FRAMES;
-                        let mag = if bitmap_x < display_bins && visual_y < TIME_FRAMES {
-                            guard.magnitudes[buffer_y * (FFT_SIZE / 2) + bitmap_x]
-                        } else {
-                            0.0
-                        };
-                        let db_val = 20.0 * (mag * 2.0 / FFT_SIZE as f32 + 1e-10).log10();
-                        if guard.is_paused {
-                            format!(
-                                "{:.0} Hz • {}\n{:.1} dB, {:.1e}",
-                                guard.current_freq,
-                                hz_to_note(guard.current_freq),
-                                db_val,
-                                mag
-                            )
-                        } else {
-                            format!(
-                                "{:.0} Hz • {}",
-                                guard.current_freq,
-                                hz_to_note(guard.current_freq)
-                            )
-                        }
+                    let text = if mouse_in_client && width > 0 {
+                        readout(ws, &guard, guard.mouse_x, guard.mouse_y, width)
                     } else {
                         String::new()
                     };
-
-                    // Copy image data only when a new FFT column exists. UI-only
-                    // repaints reuse the already uploaded bitmap.
-                    if guard.image_generation != ws.last_image_generation {
-                        ws.renderer.stage_image(&guard.image_data, ring_head);
-                        ws.last_image_generation = guard.image_generation;
-                    }
-
-                    (
-                        display_bins,
-                        mouse_in_client,
-                        text,
-                        guard.mouse_x,
-                        guard.mouse_y,
-                    )
+                    (mouse_in_client, text, guard.mouse_x, guard.mouse_y)
                 }; // mutex released here
 
-                let (db, mouse_in_client, text, mx, my) = snapshot;
+                if ws.raster.compose() {
+                    if let Err(error) = ws.renderer.upload(&ws.raster.image, width, height) {
+                        eprintln!("Upload error: {error:?}");
+                    }
+                }
                 if let Err(error) =
                     ws.renderer
-                        .paint(db, mouse_in_client, &text, mx as f32, my as f32)
+                        .paint(mouse_in_client, &text, mx as f32, my as f32)
                 {
                     eprintln!("Render error: {error:?}");
                 }
@@ -243,10 +171,6 @@ unsafe extern "system" fn window_proc(
 
                     let width = window_rect.right - window_rect.left;
                     let height = window_rect.bottom - window_rect.top;
-                    if width > 0 {
-                        let freq = (guard.mouse_x as f32 / width as f32) * MAX_HZ;
-                        guard.current_freq = freq;
-                    }
                     if guard.dragging {
                         let delta_x = screen_cursor.x - guard.drag_start.x;
                         let delta_y = screen_cursor.y - guard.drag_start.y;
@@ -484,13 +408,8 @@ fn audio_capture_session(state: &Arc<Mutex<AppState>>) -> ResultAny {
 
         let mut buffer = vec![0.0f32; FFT_SIZE];
         let mut buffer_head = 0;
-        let mut hann_window: Vec<f32> = (0..FFT_SIZE)
-            .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / FFT_SIZE as f32).cos()))
-            .collect();
-        let window_norm = cola_normalization_scalar(&hann_window, HOP_SIZE).sqrt();
-        hann_window.iter_mut().for_each(|w| *w /= window_norm);
-        let mut planner = FftPlanner::<f32>::new();
-        let fft = planner.plan_fft_forward(buffer.len());
+        let mut analyzer = Analyzer::new();
+        let mut points = Vec::new();
 
         let capture: IAudioCaptureClient = audio_client.GetService()?;
         audio_client.Start()?;
@@ -536,22 +455,16 @@ fn audio_capture_session(state: &Arc<Mutex<AppState>>) -> ResultAny {
                 }
 
                 if buffer_head == buffer.len() {
-                    let mag_column = process(&buffer, &hann_window, &fft);
-                    let rgba_column: Vec<u8> = mag_column
-                        .iter()
-                        .flat_map(|&mag| sample_to_color(mag))
-                        .collect();
+                    analyzer.analyze(&buffer, sample_rate, &mut points);
 
                     buffer.copy_within(HOP_SIZE.., 0);
                     buffer_head = FFT_SIZE - HOP_SIZE;
 
-                    const W: usize = FFT_SIZE / 2;
                     let mut guard = state.lock().unwrap();
-                    guard.ring_head = (guard.ring_head + TIME_FRAMES - 1) % TIME_FRAMES;
-                    let row = guard.ring_head;
-                    guard.image_data[row * W * 4..(row + 1) * W * 4].copy_from_slice(&rgba_column);
-                    guard.magnitudes[row * W..(row + 1) * W].copy_from_slice(&mag_column);
-                    guard.image_generation = guard.image_generation.wrapping_add(1);
+                    let slot = guard.frame_count as usize % RING;
+                    // Swap so the old slot's allocation is reused next frame.
+                    std::mem::swap(&mut guard.frames[slot], &mut points);
+                    guard.frame_count += 1;
                     let hwnd = HWND(guard.hwnd as *mut c_void);
                     drop(guard);
                     let _ = PostMessageW(Some(hwnd), WM_FFT_READY, WPARAM(0), LPARAM(0));
@@ -570,10 +483,9 @@ fn audio_capture_session(state: &Arc<Mutex<AppState>>) -> ResultAny {
 
 struct AppState {
     hwnd: isize,
-    image_data: Vec<u8>,
-    magnitudes: Vec<f32>,
-    image_generation: u64,
-    ring_head: usize,
+    /// Reassigned points of the last `RING` frames, frame f at f % RING.
+    frames: Vec<Vec<Point>>,
+    frame_count: u64,
     sample_rate: u32,
     dragging: bool,
     drag_start: POINT,
@@ -582,7 +494,6 @@ struct AppState {
     is_always_on_top: bool,
     mouse_x: i32,
     mouse_y: i32,
-    current_freq: f32,
     is_paused: bool,
 }
 
@@ -591,21 +502,19 @@ struct AppState {
 struct WindowState {
     state: Arc<Mutex<AppState>>,
     renderer: D2DRenderer,
-    last_image_generation: u64,
+    raster: Raster,
 }
 
 fn run_app() -> ResultAny {
     unsafe {
         let window = Window::new(1024, 768, Some(window_proc))?;
 
-        let d2d_renderer = D2DRenderer::new(window.hwnd(), FFT_SIZE, TIME_FRAMES)?;
+        let d2d_renderer = D2DRenderer::new(window.hwnd())?;
 
         let state = Arc::new(Mutex::new(AppState {
             hwnd: window.hwnd().0 as isize,
-            image_data: vec![0u8; (FFT_SIZE / 2) * TIME_FRAMES * 4],
-            magnitudes: vec![0.0; (FFT_SIZE / 2) * TIME_FRAMES],
-            image_generation: 0,
-            ring_head: 0,
+            frames: vec![Vec::new(); RING],
+            frame_count: 0,
             sample_rate: 48000,
             dragging: false,
             drag_start: POINT::default(),
@@ -614,14 +523,13 @@ fn run_app() -> ResultAny {
             is_always_on_top: false,
             mouse_x: 0,
             mouse_y: 0,
-            current_freq: 0.0,
             is_paused: false,
         }));
 
         let ws = Box::new(WindowState {
             state: state.clone(),
             renderer: d2d_renderer,
-            last_image_generation: u64::MAX,
+            raster: Raster::new(),
         });
         window.set_user_data(Box::into_raw(ws) as isize);
 
@@ -640,9 +548,8 @@ fn run_app() -> ResultAny {
                 let _ = InvalidateRect(Some(window.hwnd()), None, false);
 
                 // Keep UI-only updates responsive at the target display rate.
-                // The FFT image itself is staged only when image_generation
-                // changes, so this does not repeatedly copy the 4 MiB spectrum
-                // buffer.
+                // The spectrogram image is redrawn only when a frame arrives
+                // or the window changes size.
                 next_frame += frame_period;
                 if next_frame <= now {
                     // Do not accumulate lateness after a blocked or slow frame.
