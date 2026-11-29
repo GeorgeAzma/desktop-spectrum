@@ -30,6 +30,9 @@ pub struct View {
     pub log: bool,
     /// Rows of history shown.
     pub rows: usize,
+    /// Level in dB that shows as black; how quiet a sound can be and still
+    /// show. It stays where it is put so a color always means one level.
+    pub floor: f32,
 }
 
 impl View {
@@ -44,6 +47,7 @@ impl View {
             hi,
             log,
             rows: TIME_FRAMES,
+            floor: DB_MIN,
         }
     }
 
@@ -105,6 +109,15 @@ impl View {
         self.set(self.warp(lo), self.warp(hi), nyquist);
     }
 
+    pub fn shift_floor(&mut self, db: f32) {
+        self.floor = (self.floor + db).clamp(FLOOR_LOWEST, DB_MAX - 10.0);
+    }
+
+    /// Level a line needs to be clearly visible, so the readout can trust it.
+    pub fn visible_db(&self) -> f32 {
+        self.floor + 0.35 * (DB_MAX - self.floor)
+    }
+
     pub fn zoom_time(&mut self, factor: f32) {
         let rows = (self.rows as f32 * factor).round() as usize;
         self.rows = rows.clamp(MIN_ROWS, TIME_FRAMES);
@@ -121,6 +134,8 @@ impl View {
 }
 
 pub const DB_MIN: f32 = -100.0;
+/// Below this even a silent 24-bit signal's rounding noise is black.
+const FLOOR_LOWEST: f32 = -150.0;
 pub const DB_MAX: f32 = -20.0;
 
 pub struct Raster {
@@ -144,9 +159,9 @@ fn slot(row: i64) -> usize {
     row.rem_euclid(RING as i64) as usize
 }
 
-fn level(energy: f32) -> f32 {
+fn level(energy: f32, floor: f32) -> f32 {
     let db = 10.0 * (energy + 1e-30).log10();
-    ((db - DB_MIN) / (DB_MAX - DB_MIN)).clamp(0.0, 1.0)
+    ((db - floor) / (DB_MAX - floor)).clamp(0.0, 1.0)
 }
 
 fn color(x: f32) -> [u8; 4] {
@@ -243,7 +258,7 @@ impl Raster {
         for row in first.max(0)..=last {
             let s = slot(row) * w;
             for i in s..s + w {
-                self.level[i] = level(self.energy[i]);
+                self.level[i] = level(self.energy[i], self.view.floor);
             }
         }
     }
@@ -265,7 +280,13 @@ impl Raster {
             self.dirty = true;
         }
         let axis_changed = !view.same_axis(&self.view);
+        let floor_changed = view.floor != self.view.floor;
         self.view = view;
+        if floor_changed && !axis_changed && width == self.width {
+            let newest = self.synced as i64;
+            self.update_levels(newest - RING as i64 + 1, newest);
+            self.dirty = true;
+        }
 
         let behind = frame_count.saturating_sub(self.synced);
         if width != self.width

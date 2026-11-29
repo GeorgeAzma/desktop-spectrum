@@ -27,7 +27,7 @@ mod renderer;
 mod spectrum;
 mod window;
 
-use raster::{DB_MAX, DB_MIN, RING, Raster, View};
+use raster::{RING, Raster, View};
 use renderer::{D2DRenderer, Label};
 use spectrum::{Analyzer, FFT_SIZE, HOP_SIZE, Point};
 use window::Window;
@@ -38,18 +38,18 @@ const UI_FPS: u32 = 360;
 const WM_FFT_READY: u32 = WM_APP + 1;
 /// How far from the cursor, in pixels, the readout looks for a line.
 const SNAP_PX: f32 = 10.0;
-/// Lines dimmer than this are too faint to be what the cursor points at.
-const SNAP_DB: f32 = DB_MIN + 0.35 * (DB_MAX - DB_MIN);
 /// How long the frequency range stays labeled after the view changes.
 const RANGE_SHOW: Duration = Duration::from_millis(1200);
 const RANGE_FADE: Duration = Duration::from_millis(400);
 /// View change per wheel notch.
 const ZOOM_STEP: f32 = 0.85;
 const PAN_STEP: f32 = 0.1;
+const FLOOR_STEP_DB: f32 = 5.0;
 
 const HELP: &str = "Scroll\tZoom frequencies
 Shift scroll\tMove along frequencies
 Ctrl scroll\tZoom time
+Alt scroll\tBrightness
 Right click\tReset view
 L\tLog frequency scale
 Space\tPause
@@ -92,7 +92,7 @@ fn readout(ws: &WindowState, app: &AppState, mx: i32, my: i32, width: u32) -> St
         view.hz_at(x + SNAP_PX, w),
         app.sample_rate,
     )
-    .filter(|&(_, db)| db >= SNAP_DB);
+    .filter(|&(_, db)| db >= view.visible_db());
 
     let (text, db) = match line {
         Some((hz, db)) => {
@@ -125,8 +125,18 @@ fn range_labels(ws: &WindowState, width: u32, height: u32) -> Vec<Label> {
         return Vec::new();
     }
     let opacity = 1.0 - age.saturating_sub(RANGE_SHOW).as_secs_f32() / RANGE_FADE.as_secs_f32();
-    let d = ws.view.decimals();
     let y = height as f32 - 8.0;
+    if ws.floor_changed {
+        return vec![Label {
+            text: format!("{:.0} dB", ws.view.floor),
+            x: width as f32 / 2.0,
+            y,
+            anchor: (0.5, 1.0),
+            opacity,
+            panel: false,
+        }];
+    }
+    let d = ws.view.decimals();
     [
         (ws.view.lo, 10.0, 0.0),
         (ws.view.hi, width as f32 - 10.0, 1.0),
@@ -160,6 +170,7 @@ fn change_view(hwnd: HWND, change: impl FnOnce(&mut View, f32, f32)) {
     change(&mut ws.view, x_frac, nyquist);
     if ws.view != before {
         ws.view_changed = Some(Instant::now());
+        ws.floor_changed = ws.view.floor != before.floor;
     }
 }
 
@@ -384,11 +395,15 @@ unsafe extern "system" fn window_proc(
             let notches = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32 / WHEEL_DELTA as f32;
             let keys = wparam.0 & 0xFFFF;
             let (shift, ctrl) = (keys & 0x4 != 0, keys & 0x8 != 0);
+            let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
             change_view(hwnd, |view, x_frac, nyquist| {
                 if msg == WM_MOUSEHWHEEL {
                     view.pan(notches * PAN_STEP, nyquist);
                 } else if shift {
                     view.pan(-notches * PAN_STEP, nyquist);
+                } else if alt {
+                    // Up brightens: quieter sounds come into view.
+                    view.shift_floor(-notches * FLOOR_STEP_DB);
                 } else if ctrl {
                     view.zoom_time(ZOOM_STEP.powf(notches));
                 } else {
@@ -633,6 +648,8 @@ struct WindowState {
     raster: Raster,
     view: View,
     view_changed: Option<Instant>,
+    /// Whether the last change was to brightness rather than the range.
+    floor_changed: bool,
     show_help: bool,
 }
 
@@ -664,6 +681,7 @@ fn run_app() -> ResultAny {
             raster: Raster::new(),
             view: View::new(false, 24000.0),
             view_changed: None,
+            floor_changed: false,
             show_help: false,
         });
         window.set_user_data(Box::into_raw(ws) as isize);
