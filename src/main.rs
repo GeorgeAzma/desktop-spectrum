@@ -27,9 +27,8 @@ mod renderer;
 mod spectrum;
 mod window;
 
-use raster::{RING, Raster, View};
+use raster::{AUDIO_LEN, Engine, View};
 use renderer::{D2DRenderer, Label};
-use spectrum::{Analyzer, FFT_SIZE, HOP_SIZE, Point};
 use window::Window;
 
 pub type ResultAny<T = ()> = color_eyre::Result<T>;
@@ -78,21 +77,15 @@ fn hz_to_note(freq: f32, cents: bool) -> String {
 
 /// What the cursor points at: the exact frequency of a line near it, or the
 /// frequency under it when there is none.
-fn readout(ws: &WindowState, app: &AppState, mx: i32, my: i32, width: u32) -> String {
+fn readout(ws: &WindowState, paused: bool, mx: i32, my: i32, width: u32) -> String {
     let view = &ws.view;
     let w = width as f32;
-    let row = ws.raster.row_at(my as f32);
-    let x = mx as f32 + 0.5;
+    let (x, y) = (mx as f32 + 0.5, my as f32);
     let cursor_hz = view.hz_at(x, w);
-    let line = raster::line_near(
-        &app.frames,
-        app.frame_count,
-        row,
-        view.hz_at(x - SNAP_PX, w),
-        view.hz_at(x + SNAP_PX, w),
-        app.sample_rate,
-    )
-    .filter(|&(_, db)| db >= view.visible_db());
+    let line = ws
+        .engine
+        .line_near(y, x - SNAP_PX, x + SNAP_PX)
+        .filter(|&(_, db)| db >= view.visible_db());
 
     let (text, db) = match line {
         Some((hz, db)) => {
@@ -103,11 +96,11 @@ fn readout(ws: &WindowState, app: &AppState, mx: i32, my: i32, width: u32) -> St
             let d = view.decimals();
             (
                 format!("{cursor_hz:.d$} Hz • {}", hz_to_note(cursor_hz, false)),
-                ws.raster.db_at(row, mx.max(0) as usize),
+                ws.engine.db_at(x, y),
             )
         }
     };
-    if app.is_paused && db.is_finite() {
+    if paused && db.is_finite() {
         format!("{text}\n{db:.1} dB")
     } else {
         text
@@ -195,11 +188,12 @@ unsafe extern "system" fn window_proc(
                 let ws = unsafe { &mut *ws_ptr };
                 let (width, height) = ws.renderer.pixel_size();
 
-                let (mouse_in_client, text, mx, my) = {
+                let (mouse_in_client, paused, mx, my, sample_rate) = {
                     let guard = ws.state.lock().unwrap();
-                    ws.raster.sync(
-                        &guard.frames,
-                        guard.frame_count,
+                    ws.engine.pull(
+                        &guard.audio,
+                        guard.samples,
+                        guard.sample_rate,
                         width as usize,
                         height as usize,
                         ws.view,
@@ -213,17 +207,23 @@ unsafe extern "system" fn window_proc(
                     let cy = screen_cursor.y - window_rect.top;
                     let mouse_in_client =
                         cx >= 0 && cx < width as i32 && cy >= 0 && cy < height as i32;
-
-                    let text = if mouse_in_client && width > 0 {
-                        readout(ws, &guard, guard.mouse_x, guard.mouse_y, width)
-                    } else {
-                        String::new()
-                    };
-                    (mouse_in_client, text, guard.mouse_x, guard.mouse_y)
+                    (
+                        mouse_in_client,
+                        guard.is_paused,
+                        guard.mouse_x,
+                        guard.mouse_y,
+                        guard.sample_rate,
+                    )
                 }; // mutex released here
 
-                if ws.raster.compose() {
-                    if let Err(error) = ws.renderer.upload(&ws.raster.image, width, height) {
+                ws.engine.update(sample_rate);
+                let text = if mouse_in_client && width > 0 {
+                    readout(ws, paused, mx, my, width)
+                } else {
+                    String::new()
+                };
+                if ws.engine.compose() {
+                    if let Err(error) = ws.renderer.upload(&ws.engine.image, width, height) {
                         eprintln!("Upload error: {error:?}");
                     }
                 }
@@ -547,11 +547,6 @@ fn audio_capture_session(state: &Arc<Mutex<AppState>>) -> ResultAny {
 
         state.lock().unwrap().sample_rate = sample_rate;
 
-        let mut buffer = vec![0.0f32; FFT_SIZE];
-        let mut buffer_head = 0;
-        let mut analyzer = Analyzer::new();
-        let mut points = Vec::new();
-
         let capture: IAudioCaptureClient = audio_client.GetService()?;
         audio_client.Start()?;
 
@@ -585,48 +580,30 @@ fn audio_capture_session(state: &Arc<Mutex<AppState>>) -> ResultAny {
             };
             capture.ReleaseBuffer(frames)?;
 
-            let mut sample_idx = 0;
-            while sample_idx < samples.len() {
-                // Pausing freezes the displayed spectrum and discards incoming
-                // samples. Resetting the partial frame also prevents the
-                // full-buffer/zero-space infinite loop.
-                if state.lock().unwrap().is_paused {
-                    buffer_head = 0;
-                    break;
-                }
-
-                if buffer_head == buffer.len() {
-                    analyzer.analyze(&buffer, sample_rate, &mut points);
-
-                    buffer.copy_within(HOP_SIZE.., 0);
-                    buffer_head = FFT_SIZE - HOP_SIZE;
-
-                    let mut guard = state.lock().unwrap();
-                    let slot = guard.frame_count as usize % RING;
-                    // Swap so the old slot's allocation is reused next frame.
-                    std::mem::swap(&mut guard.frames[slot], &mut points);
-                    guard.frame_count += 1;
-                    let hwnd = HWND(guard.hwnd as *mut c_void);
-                    drop(guard);
-                    let _ = PostMessageW(Some(hwnd), WM_FFT_READY, WPARAM(0), LPARAM(0));
-                }
-
-                let space = buffer.len() - buffer_head;
-                let n = (samples.len() - sample_idx).min(space);
-                buffer[buffer_head..buffer_head + n]
-                    .copy_from_slice(&samples[sample_idx..sample_idx + n]);
-                buffer_head += n;
-                sample_idx += n;
+            let mut guard = state.lock().unwrap();
+            // Pausing freezes the picture; audio that plays meanwhile is
+            // not kept.
+            if guard.is_paused {
+                continue;
             }
+            for &sample in &samples {
+                let at = guard.samples as usize % AUDIO_LEN;
+                guard.audio[at] = sample;
+                guard.samples += 1;
+            }
+            let hwnd = HWND(guard.hwnd as *mut c_void);
+            drop(guard);
+            let _ = PostMessageW(Some(hwnd), WM_FFT_READY, WPARAM(0), LPARAM(0));
         }
     }
 }
 
 struct AppState {
     hwnd: isize,
-    /// Reassigned points of the last `RING` frames, frame f at f % RING.
-    frames: Vec<Vec<Point>>,
-    frame_count: u64,
+    /// The last `AUDIO_LEN` mono samples, sample i at i % AUDIO_LEN.
+    audio: Vec<f32>,
+    /// Samples captured so far.
+    samples: u64,
     sample_rate: u32,
     dragging: bool,
     drag_start: POINT,
@@ -645,7 +622,7 @@ struct AppState {
 struct WindowState {
     state: Arc<Mutex<AppState>>,
     renderer: D2DRenderer,
-    raster: Raster,
+    engine: Engine,
     view: View,
     view_changed: Option<Instant>,
     /// Whether the last change was to brightness rather than the range.
@@ -661,8 +638,8 @@ fn run_app() -> ResultAny {
 
         let state = Arc::new(Mutex::new(AppState {
             hwnd: window.hwnd().0 as isize,
-            frames: vec![Vec::new(); RING],
-            frame_count: 0,
+            audio: vec![0.0; AUDIO_LEN],
+            samples: 0,
             sample_rate: 48000,
             dragging: false,
             drag_start: POINT::default(),
@@ -678,7 +655,7 @@ fn run_app() -> ResultAny {
         let ws = Box::new(WindowState {
             state: state.clone(),
             renderer: d2d_renderer,
-            raster: Raster::new(),
+            engine: Engine::new(),
             view: View::new(false, 24000.0),
             view_changed: None,
             floor_changed: false,
@@ -723,8 +700,33 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 
+/// Opts out of Windows' power throttling, which runs processes it deems in
+/// the background (such as this window while another has focus) on slow
+/// cores at low clocks. A live display has to keep up with the audio.
+fn run_unthrottled() {
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+        ProcessPowerThrottling, SetProcessInformation,
+    };
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    let _ = unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            &state as *const _ as *const c_void,
+            std::mem::size_of_val(&state) as u32,
+        )
+    };
+}
+
 fn main() -> color_eyre::Result<()> {
     color_eyre::install()?;
+    run_unthrottled();
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).ok() };
     Ok(run_app()?)
 }
