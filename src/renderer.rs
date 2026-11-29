@@ -20,6 +20,7 @@ pub struct D2DRenderer {
     bitmap: Option<(ID2D1Bitmap, u32, u32)>,
     dwrite_factory: IDWriteFactory,
     text_format: IDWriteTextFormat,
+    help_format: IDWriteTextFormat,
     white_brush: ID2D1SolidColorBrush,
     shadow_brush: ID2D1SolidColorBrush,
 }
@@ -47,7 +48,7 @@ impl D2DRenderer {
             };
 
             let render_target = factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)?;
-            render_target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+            render_target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
             let white_brush = render_target.CreateSolidColorBrush(
                 &D2D1_COLOR_F {
@@ -78,12 +79,24 @@ impl D2DRenderer {
                 14.0,
                 w!("en-us"),
             )?;
+            let help_format = dwrite_factory.CreateTextFormat(
+                w!("Segoe UI"),
+                None,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                14.0,
+                w!("en-us"),
+            )?;
+            // Keys and what they do line up in two columns.
+            help_format.SetIncrementalTabStop(96.0)?;
 
             Ok(Self {
                 render_target,
                 bitmap: None,
                 dwrite_factory,
                 text_format,
+                help_format,
                 white_brush,
                 shadow_brush,
             })
@@ -128,7 +141,7 @@ impl D2DRenderer {
         Ok(())
     }
 
-    pub fn paint(&self, mouse_in_client: bool, text: &str, mouse_x: f32, mouse_y: f32) -> ResultAny {
+    pub fn paint(&self, labels: &[Label]) -> ResultAny {
         unsafe {
             self.render_target.BeginDraw();
 
@@ -149,51 +162,84 @@ impl D2DRenderer {
                 );
             }
 
-            if mouse_in_client {
-                // Convert physical pixel coords to DIPs for D2D
-                let mut dpi_x = 0.0f32;
-                let mut dpi_y = 0.0f32;
-                self.render_target.GetDpi(&mut dpi_x, &mut dpi_y);
-                let mx = mouse_x * 96.0 / dpi_x;
-                let my = mouse_y * 96.0 / dpi_y;
-
-                let wide_text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-                let text_layout = self.dwrite_factory.CreateTextLayout(
-                    &wide_text,
-                    &self.text_format,
-                    400.0,
-                    60.0,
-                );
-                if let Ok(layout) = text_layout {
-                    // Shadow
-                    let shadow_origin = windows_numerics::Vector2 {
-                        X: mx + 14.0,
-                        Y: my - 4.0,
-                    };
-                    self.render_target.DrawTextLayout(
-                        shadow_origin,
-                        &layout,
-                        &self.shadow_brush,
-                        D2D1_DRAW_TEXT_OPTIONS_NONE,
-                    );
-                    // Foreground
-                    let text_origin = windows_numerics::Vector2 {
-                        X: mx + 13.0,
-                        Y: my - 5.0,
-                    };
-                    self.render_target.DrawTextLayout(
-                        text_origin,
-                        &layout,
-                        &self.white_brush,
-                        D2D1_DRAW_TEXT_OPTIONS_NONE,
-                    );
-                }
+            let mut dpi_x = 0.0f32;
+            let mut dpi_y = 0.0f32;
+            self.render_target.GetDpi(&mut dpi_x, &mut dpi_y);
+            for label in labels {
+                self.draw_label(label, dpi_x / 96.0, dpi_y / 96.0);
             }
 
             self.render_target.EndDraw(None, None)?;
         }
         Ok(())
     }
+
+    unsafe fn draw_label(&self, label: &Label, scale_x: f32, scale_y: f32) {
+        unsafe {
+            let wide: Vec<u16> = label.text.encode_utf16().collect();
+            let format = if label.panel {
+                &self.help_format
+            } else {
+                &self.text_format
+            };
+            let Ok(layout) = self
+                .dwrite_factory
+                .CreateTextLayout(&wide, format, 2000.0, 2000.0)
+            else {
+                return;
+            };
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut metrics).is_err() {
+                return;
+            }
+            let x = (label.x / scale_x - label.anchor.0 * metrics.width).round();
+            let y = (label.y / scale_y - label.anchor.1 * metrics.height).round();
+
+            self.shadow_brush.SetOpacity(label.opacity * if label.panel { 0.8 } else { 1.0 });
+            self.white_brush.SetOpacity(label.opacity);
+            if label.panel {
+                let pad = 16.0;
+                self.render_target.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: x - pad,
+                            top: y - pad,
+                            right: x + metrics.width + pad,
+                            bottom: y + metrics.height + pad,
+                        },
+                        radiusX: 8.0,
+                        radiusY: 8.0,
+                    },
+                    &self.shadow_brush,
+                );
+            } else {
+                self.render_target.DrawTextLayout(
+                    windows_numerics::Vector2 { X: x + 1.0, Y: y + 1.0 },
+                    &layout,
+                    &self.shadow_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                );
+            }
+            self.render_target.DrawTextLayout(
+                windows_numerics::Vector2 { X: x, Y: y },
+                &layout,
+                &self.white_brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+        }
+    }
+}
+
+/// Text over the spectrogram, placed in physical pixels.
+pub struct Label {
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    /// Which point of the text sits at (x, y), as fractions of its size.
+    pub anchor: (f32, f32),
+    pub opacity: f32,
+    /// Drawn on a dark panel instead of with a shadow.
+    pub panel: bool,
 }
 
 // use std::{ffi::CStr, mem::ManuallyDrop, ptr::null_mut};

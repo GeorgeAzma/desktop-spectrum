@@ -7,13 +7,118 @@
 //! with Lanczos-3, in brightness space so that thin lines stay bright and
 //! ringing stays small next to them.
 
-use crate::spectrum::{FFT_SIZE, MAX_HZ, Point, ROW_REACH};
+use crate::spectrum::{FFT_SIZE, Point, ROW_REACH};
 
-/// Rows of history shown.
+/// Most rows of history shown.
 pub const TIME_FRAMES: usize = 512;
+const MIN_ROWS: usize = 32;
 /// Frames kept: the shown rows, plus rows still receiving energy from frames
 /// on both sides.
 pub const RING: usize = TIME_FRAMES + 4 * ROW_REACH as usize;
+
+/// Lowest frequency on a log axis. Below it is barely audible, yet each
+/// octave there would take as much width as any other.
+const LOG_FLOOR_HZ: f32 = 20.0;
+const MIN_SPAN_HZ: f32 = 2.0;
+
+/// What part of the spectrum is on screen. Zooming and panning work in the
+/// axis's own units, so on a log axis every step is the same musical size.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct View {
+    pub lo: f32,
+    pub hi: f32,
+    pub log: bool,
+    /// Rows of history shown.
+    pub rows: usize,
+}
+
+impl View {
+    pub fn new(log: bool, nyquist: f32) -> Self {
+        let (lo, hi) = if log {
+            (LOG_FLOOR_HZ, 20000.0f32.min(nyquist))
+        } else {
+            (0.0, 5000.0f32.min(nyquist))
+        };
+        Self {
+            lo,
+            hi,
+            log,
+            rows: TIME_FRAMES,
+        }
+    }
+
+    fn warp(&self, hz: f32) -> f32 {
+        if self.log { hz.max(1e-6).ln() } else { hz }
+    }
+
+    fn unwarp(&self, u: f32) -> f32 {
+        if self.log { u.exp() } else { u }
+    }
+
+    pub fn x_of(&self, hz: f32, width: f32) -> f32 {
+        let (a, b) = (self.warp(self.lo), self.warp(self.hi));
+        (self.warp(hz) - a) / (b - a) * width
+    }
+
+    pub fn hz_at(&self, x: f32, width: f32) -> f32 {
+        let (a, b) = (self.warp(self.lo), self.warp(self.hi));
+        self.unwarp(a + x / width * (b - a))
+    }
+
+    fn same_axis(&self, other: &View) -> bool {
+        (self.lo, self.hi, self.log) == (other.lo, other.hi, other.log)
+    }
+
+    /// Sets the range in axis units, kept within what was analyzed.
+    fn set(&mut self, a: f32, b: f32, nyquist: f32) {
+        let floor = if self.log { LOG_FLOOR_HZ } else { 0.0 };
+        let (min, max) = (self.warp(floor), self.warp(nyquist));
+        let span = (b - a).min(max - min);
+        let a = a.clamp(min, max - span);
+        let (lo, hi) = (self.unwarp(a), self.unwarp(a + span));
+        if hi - lo >= MIN_SPAN_HZ {
+            self.lo = lo;
+            self.hi = hi;
+        }
+    }
+
+    /// Scales the range by `factor` around the point at `x_frac` of the width,
+    /// so whatever is under the cursor stays under it.
+    pub fn zoom(&mut self, x_frac: f32, factor: f32, nyquist: f32) {
+        let (a, b) = (self.warp(self.lo), self.warp(self.hi));
+        let c = a + x_frac * (b - a);
+        self.set(c - (c - a) * factor, c + (b - c) * factor, nyquist);
+    }
+
+    /// Moves the range by `frac` of its width.
+    pub fn pan(&mut self, frac: f32, nyquist: f32) {
+        let (a, b) = (self.warp(self.lo), self.warp(self.hi));
+        let d = frac * (b - a);
+        self.set(a + d, b + d, nyquist);
+    }
+
+    /// Switches the axis, keeping the same frequencies on screen.
+    pub fn set_log(&mut self, log: bool, nyquist: f32) {
+        let lo = if log { self.lo.max(LOG_FLOOR_HZ) } else { self.lo };
+        let hi = self.hi;
+        self.log = log;
+        self.set(self.warp(lo), self.warp(hi), nyquist);
+    }
+
+    pub fn zoom_time(&mut self, factor: f32) {
+        let rows = (self.rows as f32 * factor).round() as usize;
+        self.rows = rows.clamp(MIN_ROWS, TIME_FRAMES);
+    }
+
+    /// Fewest decimals that still tell apart frequencies a pixel or so apart.
+    pub fn decimals(&self) -> usize {
+        match self.hi - self.lo {
+            s if s < 20.0 => 2,
+            s if s < 200.0 => 1,
+            _ => 0,
+        }
+    }
+}
 
 pub const DB_MIN: f32 = -100.0;
 pub const DB_MAX: f32 = -20.0;
@@ -21,6 +126,7 @@ pub const DB_MAX: f32 = -20.0;
 pub struct Raster {
     width: usize,
     height: usize,
+    view: View,
     /// Power per pixel, `RING` rows of `width`, indexed by row % RING.
     energy: Vec<f32>,
     /// Brightness 0..1 of `energy`.
@@ -28,6 +134,7 @@ pub struct Raster {
     synced: u64,
     /// Lanczos taps from shown rows to window rows: first row, weights.
     taps: Vec<(isize, Vec<f32>)>,
+    taps_for: (usize, usize),
     lut: Vec<[u8; 4]>,
     pub image: Vec<u8>,
     dirty: bool,
@@ -89,10 +196,12 @@ impl Raster {
         Self {
             width: 0,
             height: 0,
+            view: View::new(false, 24000.0),
             energy: Vec::new(),
             level: Vec::new(),
             synced: 0,
             taps: Vec::new(),
+            taps_for: (0, 0),
             lut: (0..1024).map(|i| color(i as f32 / 1023.0)).collect(),
             image: Vec::new(),
             dirty: true,
@@ -101,11 +210,13 @@ impl Raster {
 
     fn deposit(&mut self, frame: u64, points: &[Point]) {
         let w = self.width;
-        let px_per_hz = w as f32 / MAX_HZ;
         for p in points {
             // Pixel i spans [i, i+1); split energy between the two nearest
             // pixel centers in frequency and the two nearest rows in time.
-            let x = p.hz * px_per_hz - 0.5;
+            let x = self.view.x_of(p.hz, w as f32) - 0.5;
+            if !(-1.0..w as f32).contains(&x) {
+                continue;
+            }
             let x0 = x.floor();
             let fx = x - x0;
             let x0 = x0 as isize;
@@ -137,17 +248,32 @@ impl Raster {
         }
     }
 
-    /// Brings the raster up to `frame_count` frames at the given pixel size.
-    pub fn sync(&mut self, frames: &[Vec<Point>], frame_count: u64, width: usize, height: usize) {
-        if height != self.height {
-            self.height = height;
-            self.taps = lanczos_taps(TIME_FRAMES, height.max(1));
+    /// Brings the raster up to `frame_count` frames at the given pixel size
+    /// and view.
+    pub fn sync(
+        &mut self,
+        frames: &[Vec<Point>],
+        frame_count: u64,
+        width: usize,
+        height: usize,
+        view: View,
+    ) {
+        self.height = height;
+        if (view.rows, height) != self.taps_for {
+            self.taps_for = (view.rows, height);
+            self.taps = lanczos_taps(view.rows, height.max(1));
             self.dirty = true;
         }
+        let axis_changed = !view.same_axis(&self.view);
+        self.view = view;
 
         let behind = frame_count.saturating_sub(self.synced);
-        if width != self.width || behind > (RING / 2) as u64 || frame_count < self.synced {
-            // Redraw every kept frame at the new width.
+        if width != self.width
+            || axis_changed
+            || behind > (RING / 2) as u64
+            || frame_count < self.synced
+        {
+            // Redraw every kept frame on the new axis.
             self.width = width;
             self.energy = vec![0.0; RING * width];
             self.level = vec![0.0; RING * width];
@@ -180,8 +306,9 @@ impl Raster {
 
     /// Absolute row under a window y coordinate.
     pub fn row_at(&self, y: f32) -> i64 {
-        let shown = ((y + 0.5) / self.height.max(1) as f32 * TIME_FRAMES as f32) as i64;
-        self.newest() - shown.clamp(0, TIME_FRAMES as i64 - 1)
+        let rows = self.view.rows as i64;
+        let shown = ((y + 0.5) / self.height.max(1) as f32 * rows as f32) as i64;
+        self.newest() - shown.clamp(0, rows - 1)
     }
 
     pub fn db_at(&self, row: i64, x: usize) -> f32 {
@@ -204,6 +331,7 @@ impl Raster {
         let level = &self.level;
         let taps = &self.taps;
         let lut = &self.lut;
+        let rows = self.view.rows as isize;
 
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
         let rows_per = h.div_ceil(threads);
@@ -216,7 +344,7 @@ impl Raster {
                         acc.fill(0.0);
                         for (t, &wt) in weights.iter().enumerate() {
                             // Edge rows repeat; rows before any audio are dark.
-                            let shown = (first + t as isize).clamp(0, TIME_FRAMES as isize - 1);
+                            let shown = (first + t as isize).clamp(0, rows - 1);
                             let row = newest - shown as i64;
                             if row < 0 {
                                 continue;
@@ -238,14 +366,15 @@ impl Raster {
     }
 }
 
-/// The line nearest `hz` on `row`, as its energy-weighted frequency and level
-/// in dB. Read from the reassigned points, so it is finer than a pixel.
+/// The strongest line between `lo` and `hi` Hz on `row`, as its
+/// energy-weighted frequency and level in dB. Read from the reassigned points,
+/// so it is finer than a pixel.
 pub fn line_near(
     frames: &[Vec<Point>],
     frame_count: u64,
     row: i64,
-    hz: f32,
-    radius_hz: f32,
+    lo: f32,
+    hi: f32,
     sample_rate: u32,
 ) -> Option<(f32, f32)> {
     let mut near: Vec<(f32, f32)> = Vec::new();
@@ -253,7 +382,7 @@ pub fn line_near(
     for f in (row - ROW_REACH).max(oldest)..=(row + ROW_REACH).min(frame_count as i64 - 1) {
         for p in &frames[f as usize % RING] {
             let off = (f as f32 + p.dt - row as f32).abs();
-            if off < 1.0 && (p.hz - hz).abs() <= radius_hz {
+            if off < 1.0 && (lo..=hi).contains(&p.hz) {
                 near.push((p.hz, p.energy * (1.0 - off)));
             }
         }
@@ -306,7 +435,7 @@ mod tests {
             let start = f * HOP_SIZE;
             analyzer.analyze(&signal[start..start + FFT_SIZE], sr, &mut frames[f]);
         }
-        let near = |hz| line_near(&frames, 20, 10, hz, 10.0, sr).unwrap();
+        let near = |hz: f32| line_near(&frames, 20, 10, hz - 10.0, hz + 10.0, sr).unwrap();
         let (hz, db) = near(455.0);
         assert!((hz - 452.3).abs() < 0.1, "{hz}");
         assert!((db + 20.0).abs() < 2.0, "{db}");

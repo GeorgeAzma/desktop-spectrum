@@ -18,7 +18,6 @@ use std::{f32::consts::PI, sync::Arc};
 
 pub const FFT_SIZE: usize = 8192;
 pub const HOP_SIZE: usize = FFT_SIZE / 8;
-pub const MAX_HZ: f32 = 5000.0;
 
 /// Farthest row, relative to its own frame, that a frame's energy can land
 /// on: half a window, plus one row for interpolation between rows.
@@ -95,10 +94,9 @@ impl Analyzer {
 
         let n = FFT_SIZE as f32;
         let bin_hz = sample_rate as f32 / n;
-        // Bins just above the visible range can reassign into it.
-        let last_bin = ((MAX_HZ / bin_hz).ceil() as usize + 3).min(FFT_SIZE / 2 - 1);
+        let nyquist = sample_rate as f32 / 2.0;
 
-        for k in 1..=last_bin {
+        for k in 1..FFT_SIZE / 2 {
             let xh = self.xh[k];
             let power = xh.norm_sqr();
             let energy = power * self.energy_scale;
@@ -116,7 +114,7 @@ impl Analyzer {
                 continue;
             }
             let hz = (k as f32 + dk) * bin_hz;
-            if !(0.0..=MAX_HZ).contains(&hz) {
+            if !(0.0..=nyquist).contains(&hz) {
                 continue;
             }
             out.push(Point {

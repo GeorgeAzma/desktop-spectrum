@@ -10,3 +10,9 @@ Visualize live spectrogram from desktop audio
 - `RMB_DRAG` resize window
 - `SPACE` pause
 - `T` toggle always on top
+- `SCROLL` zoom frequencies around the cursor
+- `SHIFT_SCROLL` move along frequencies
+- `CTRL_SCROLL` zoom time
+- `RMB` click to reset view
+- `L` log frequency scale
+- `H` help

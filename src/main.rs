@@ -27,9 +27,9 @@ mod renderer;
 mod spectrum;
 mod window;
 
-use raster::{DB_MAX, DB_MIN, RING, Raster};
-use renderer::D2DRenderer;
-use spectrum::{Analyzer, FFT_SIZE, HOP_SIZE, MAX_HZ, Point};
+use raster::{DB_MAX, DB_MIN, RING, Raster, View};
+use renderer::{D2DRenderer, Label};
+use spectrum::{Analyzer, FFT_SIZE, HOP_SIZE, Point};
 use window::Window;
 
 pub type ResultAny<T = ()> = color_eyre::Result<T>;
@@ -40,6 +40,23 @@ const WM_FFT_READY: u32 = WM_APP + 1;
 const SNAP_PX: f32 = 10.0;
 /// Lines dimmer than this are too faint to be what the cursor points at.
 const SNAP_DB: f32 = DB_MIN + 0.35 * (DB_MAX - DB_MIN);
+/// How long the frequency range stays labeled after the view changes.
+const RANGE_SHOW: Duration = Duration::from_millis(1200);
+const RANGE_FADE: Duration = Duration::from_millis(400);
+/// View change per wheel notch.
+const ZOOM_STEP: f32 = 0.85;
+const PAN_STEP: f32 = 0.1;
+
+const HELP: &str = "Scroll\tZoom frequencies
+Shift scroll\tMove along frequencies
+Ctrl scroll\tZoom time
+Right click\tReset view
+L\tLog frequency scale
+Space\tPause
+T\tKeep on top
+Drag\tMove window
+Right drag\tResize window
+Esc\tQuit";
 
 /// Nearest note, with how far off it is in cents when `cents` is set.
 fn hz_to_note(freq: f32, cents: bool) -> String {
@@ -62,31 +79,87 @@ fn hz_to_note(freq: f32, cents: bool) -> String {
 /// What the cursor points at: the exact frequency of a line near it, or the
 /// frequency under it when there is none.
 fn readout(ws: &WindowState, app: &AppState, mx: i32, my: i32, width: u32) -> String {
+    let view = &ws.view;
+    let w = width as f32;
     let row = ws.raster.row_at(my as f32);
-    let cursor_hz = (mx as f32 + 0.5) / width as f32 * MAX_HZ;
-    let radius = SNAP_PX * MAX_HZ / width as f32;
+    let x = mx as f32 + 0.5;
+    let cursor_hz = view.hz_at(x, w);
     let line = raster::line_near(
         &app.frames,
         app.frame_count,
         row,
-        cursor_hz,
-        radius,
+        view.hz_at(x - SNAP_PX, w),
+        view.hz_at(x + SNAP_PX, w),
         app.sample_rate,
     )
     .filter(|&(_, db)| db >= SNAP_DB);
 
     let (text, db) = match line {
-        Some((hz, db)) => (format!("{hz:.1} Hz • {}", hz_to_note(hz, true)), db),
-        None => (
-            format!("{cursor_hz:.0} Hz • {}", hz_to_note(cursor_hz, false)),
-            ws.raster.db_at(row, mx.max(0) as usize),
-        ),
+        Some((hz, db)) => {
+            let d = view.decimals() + 1;
+            (format!("{hz:.d$} Hz • {}", hz_to_note(hz, true)), db)
+        }
+        None => {
+            let d = view.decimals();
+            (
+                format!("{cursor_hz:.d$} Hz • {}", hz_to_note(cursor_hz, false)),
+                ws.raster.db_at(row, mx.max(0) as usize),
+            )
+        }
     };
     if app.is_paused && db.is_finite() {
-        format!("{text}
-{db:.1} dB")
+        format!("{text}\n{db:.1} dB")
     } else {
         text
+    }
+}
+
+/// The view's frequency range at the bottom corners, fading out shortly after
+/// the last change.
+fn range_labels(ws: &WindowState, width: u32, height: u32) -> Vec<Label> {
+    let Some(changed) = ws.view_changed else {
+        return Vec::new();
+    };
+    let age = changed.elapsed();
+    if age > RANGE_SHOW + RANGE_FADE {
+        return Vec::new();
+    }
+    let opacity = 1.0 - age.saturating_sub(RANGE_SHOW).as_secs_f32() / RANGE_FADE.as_secs_f32();
+    let d = ws.view.decimals();
+    let y = height as f32 - 8.0;
+    [
+        (ws.view.lo, 10.0, 0.0),
+        (ws.view.hi, width as f32 - 10.0, 1.0),
+    ]
+    .into_iter()
+    .map(|(hz, x, ax)| Label {
+        text: format!("{hz:.d$} Hz"),
+        x,
+        y,
+        anchor: (ax, 1.0),
+        opacity,
+        panel: false,
+    })
+    .collect()
+}
+
+/// Applies a change to the view and labels the new range.
+fn change_view(hwnd: HWND, change: impl FnOnce(&mut View, f32, f32)) {
+    let ws_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
+    if ws_ptr.is_null() {
+        return;
+    }
+    let ws = unsafe { &mut *ws_ptr };
+    let (nyquist, mx) = {
+        let guard = ws.state.lock().unwrap();
+        (guard.sample_rate as f32 / 2.0, guard.mouse_x)
+    };
+    let (width, _) = ws.renderer.pixel_size();
+    let x_frac = ((mx as f32 + 0.5) / width.max(1) as f32).clamp(0.0, 1.0);
+    let before = ws.view;
+    change(&mut ws.view, x_frac, nyquist);
+    if ws.view != before {
+        ws.view_changed = Some(Instant::now());
     }
 }
 
@@ -118,6 +191,7 @@ unsafe extern "system" fn window_proc(
                         guard.frame_count,
                         width as usize,
                         height as usize,
+                        ws.view,
                     );
 
                     let mut screen_cursor = POINT::default();
@@ -142,10 +216,28 @@ unsafe extern "system" fn window_proc(
                         eprintln!("Upload error: {error:?}");
                     }
                 }
-                if let Err(error) =
-                    ws.renderer
-                        .paint(mouse_in_client, &text, mx as f32, my as f32)
-                {
+                let mut labels = range_labels(ws, width, height);
+                if mouse_in_client && !ws.show_help {
+                    labels.push(Label {
+                        text,
+                        x: mx as f32 + 16.0,
+                        y: my as f32 - 6.0,
+                        anchor: (0.0, 0.0),
+                        opacity: 1.0,
+                        panel: false,
+                    });
+                }
+                if ws.show_help {
+                    labels.push(Label {
+                        text: HELP.to_string(),
+                        x: width as f32 / 2.0,
+                        y: height as f32 / 2.0,
+                        anchor: (0.5, 0.5),
+                        opacity: 1.0,
+                        panel: true,
+                    });
+                }
+                if let Err(error) = ws.renderer.paint(&labels) {
                     eprintln!("Render error: {error:?}");
                 }
 
@@ -195,6 +287,7 @@ unsafe extern "system" fn window_proc(
                         let delta_x = screen_cursor.x - guard.resize_start.x;
                         let delta_y = screen_cursor.y - guard.resize_start.y;
                         guard.resize_start = screen_cursor;
+                        guard.resize_moved |= delta_x != 0 || delta_y != 0;
 
                         let new_width = (width + delta_x).max(200);
                         let new_height = (height + delta_y).max(200);
@@ -263,6 +356,7 @@ unsafe extern "system" fn window_proc(
                 let ws = unsafe { &*ws_ptr };
                 if let Ok(mut guard) = ws.state.lock() {
                     guard.resizing = true;
+                    guard.resize_moved = false;
                     unsafe { GetPhysicalCursorPos(&mut guard.resize_start).ok() };
                     unsafe { SetCapture(hwnd) };
                 }
@@ -273,11 +367,34 @@ unsafe extern "system" fn window_proc(
             let ws_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
             if !ws_ptr.is_null() {
                 let ws = unsafe { &*ws_ptr };
-                if let Ok(mut guard) = ws.state.lock() {
+                let clicked = if let Ok(mut guard) = ws.state.lock() {
                     guard.resizing = false;
                     unsafe { ReleaseCapture().unwrap() };
+                    !guard.resize_moved
+                } else {
+                    false
+                };
+                if clicked {
+                    change_view(hwnd, |view, _, nyquist| *view = View::new(view.log, nyquist));
                 }
             }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            let notches = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32 / WHEEL_DELTA as f32;
+            let keys = wparam.0 & 0xFFFF;
+            let (shift, ctrl) = (keys & 0x4 != 0, keys & 0x8 != 0);
+            change_view(hwnd, |view, x_frac, nyquist| {
+                if msg == WM_MOUSEHWHEEL {
+                    view.pan(notches * PAN_STEP, nyquist);
+                } else if shift {
+                    view.pan(-notches * PAN_STEP, nyquist);
+                } else if ctrl {
+                    view.zoom_time(ZOOM_STEP.powf(notches));
+                } else {
+                    view.zoom(x_frac, ZOOM_STEP.powf(notches), nyquist);
+                }
+            });
             LRESULT(0)
         }
         WM_KEYDOWN => {
@@ -293,6 +410,15 @@ unsafe extern "system" fn window_proc(
                         if let Ok(mut guard) = ws.state.lock() {
                             guard.is_paused = !guard.is_paused;
                         }
+                    }
+                }
+                VK_L => change_view(hwnd, |view, _, nyquist| view.set_log(!view.log, nyquist)),
+                VK_H => {
+                    let ws_ptr =
+                        unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
+                    if !ws_ptr.is_null() {
+                        let ws = unsafe { &mut *ws_ptr };
+                        ws.show_help = !ws.show_help;
                     }
                 }
                 VK_T => {
@@ -491,6 +617,8 @@ struct AppState {
     drag_start: POINT,
     resizing: bool,
     resize_start: POINT,
+    /// Whether the cursor moved since the right button went down.
+    resize_moved: bool,
     is_always_on_top: bool,
     mouse_x: i32,
     mouse_y: i32,
@@ -503,6 +631,9 @@ struct WindowState {
     state: Arc<Mutex<AppState>>,
     renderer: D2DRenderer,
     raster: Raster,
+    view: View,
+    view_changed: Option<Instant>,
+    show_help: bool,
 }
 
 fn run_app() -> ResultAny {
@@ -520,6 +651,7 @@ fn run_app() -> ResultAny {
             drag_start: POINT::default(),
             resizing: false,
             resize_start: POINT::default(),
+            resize_moved: false,
             is_always_on_top: false,
             mouse_x: 0,
             mouse_y: 0,
@@ -530,6 +662,9 @@ fn run_app() -> ResultAny {
             state: state.clone(),
             renderer: d2d_renderer,
             raster: Raster::new(),
+            view: View::new(false, 24000.0),
+            view_changed: None,
+            show_help: false,
         });
         window.set_user_data(Box::into_raw(ws) as isize);
 
