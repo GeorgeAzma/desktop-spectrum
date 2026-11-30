@@ -1,17 +1,15 @@
-//! Analysis matched to the view, drawn one pixel per row and column.
+//! Analysis of the audio, drawn one pixel per row and column.
 //!
 //! Every window trades time detail for frequency detail: its blur in time
-//! times its blur in frequency is fixed. The useful trade depends on what is
-//! on screen. The window here is chosen so its blur covers the same number of
-//! pixels across as down, at every frequency on screen. Zooming into
-//! frequencies lengthens it to separate closer tones; zooming into time
-//! shortens it to separate closer events. On a log axis a pixel spans more Hz
-//! the higher it is, so high frequencies get short windows and react fast,
-//! while low ones get the long windows they need.
+//! times its blur in frequency is fixed. The trade here depends only on the
+//! frequency, never on the view, so zooming magnifies what was measured
+//! instead of measuring something else. A short window keeps changes in
+//! pitch sharp; it only grows where it could no longer tell neighbouring
+//! semitones apart, which is in the bass.
 //!
-//! Where the ideal length changes across the screen, nearby lengths are
-//! analyzed and blended by frequency. Each pixel row is a fixed slice of time
-//! and each column a slice of the axis, so the image is never resampled.
+//! Where the length changes across the screen, nearby lengths are analyzed
+//! and blended by frequency. Each pixel row is a fixed slice of time and each
+//! column a slice of the axis, so the image is never resampled.
 
 use crate::spectrum::{self, Point, WINDOW_SIGMAS, Windows, Workspace, fast_sizes};
 use rustfft::FftPlanner;
@@ -38,6 +36,10 @@ const MIN_SPAN_HZ: f32 = 2.0;
 const DEFAULT_SECONDS: f32 = 10.0;
 const MIN_SECONDS: f32 = 0.25;
 const MAX_SECONDS: f32 = 60.0;
+
+/// Window deviation in seconds where it needn't grow: short enough that
+/// pitch glides and vibrato stay sharp.
+const STEADY_SIGMA: f32 = 0.023;
 
 const MIN_WINDOW: usize = 64;
 const MAX_WINDOW: usize = 65536;
@@ -98,15 +100,6 @@ impl View {
     pub fn hz_at(&self, x: f32, width: f32) -> f32 {
         let (a, b) = (self.warp(self.lo), self.warp(self.hi));
         self.unwarp(a + x / width * (b - a))
-    }
-
-    /// Hz one pixel spans at `hz`.
-    fn hz_per_px(&self, hz: f32, width: f32) -> f32 {
-        if self.log {
-            hz * (self.hi / self.lo).ln() / width
-        } else {
-            (self.hi - self.lo) / width
-        }
     }
 
     /// Sets the range in axis units, kept within what was analyzed.
@@ -289,16 +282,16 @@ struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
-    /// log2 of the window length whose blur covers as many pixels across as
-    /// down at `hz`.
+    /// log2 of the window length used at `hz`.
     ///
-    /// A Gaussian of deviation σ seconds blurs time by σ/√2 and frequency by
-    /// 1/(2√2·πσ). Equal pixel counts give σ² = row seconds / (2π·Hz per px).
+    /// A Gaussian of deviation σ seconds separates tones about 2 deviations
+    /// of its spectrum apart, 1/(πσ) Hz. Neighbouring semitones are 5.9%
+    /// apart, so below the frequency where that equals 1/(πσ) the window
+    /// grows as 1/f to keep them apart.
     fn window_log2(&self, hz: f32) -> f32 {
         let sr = self.sample_rate as f32;
-        let row = self.row_samples as f32 / sr;
-        let per_px = self.view.hz_per_px(hz.max(1.0), self.width).max(1e-6);
-        let sigma = (row / (2.0 * PI * per_px)).sqrt() * sr;
+        let semitone = 2f32.powf(1.0 / 12.0) - 1.0;
+        let sigma = STEADY_SIGMA.max(1.0 / (PI * semitone * hz.max(1.0))) * sr;
         (WINDOW_SIGMAS * sigma)
             .log2()
             .clamp(self.l_range.0, self.l_range.1)
@@ -851,22 +844,21 @@ mod tests {
     }
 
     #[test]
-    fn readout_picks_the_nearest_of_two_close_tones() {
+    fn readout_tells_neighbouring_semitones_apart() {
         let sr = 48000;
         let signal: Vec<f32> = (0..sr as usize * 3)
             .map(|i| {
                 let t = i as f32 / sr as f32;
-                0.1 * (2.0 * PI * 440.0 * t).sin() + 0.1 * (2.0 * PI * 452.3 * t).sin()
+                0.1 * (2.0 * PI * 440.0 * t).sin() + 0.1 * (2.0 * PI * 466.16 * t).sin()
             })
             .collect();
-        // Zoomed in, as one would to read two tones this close.
-        let view = View { lo: 400.0, hi: 500.0, seconds: 4.0, ..View::new(false, 24000.0) };
+        let view = View { seconds: 4.0, ..View::new(false, 24000.0) };
         let (w, h) = (1024, 400);
         let e = render(&signal, sr, w, h, view);
         let x = |hz: f32| view.x_of(hz, w as f32);
         let y = 200.0;
-        let (hz, db) = e.line_near(y, x(452.3) - 3.0, x(452.3) + 3.0).unwrap();
-        assert!((hz - 452.3).abs() < 0.2, "{hz}");
+        let (hz, db) = e.line_near(y, x(466.16) - 3.0, x(466.16) + 3.0).unwrap();
+        assert!((hz - 466.16).abs() < 0.2, "{hz}");
         assert!((db + 20.0).abs() < 2.0, "{db}");
         let (low, _) = e.line_near(y, x(440.0) - 3.0, x(440.0) + 3.0).unwrap();
         assert!((low - 440.0).abs() < 0.2, "{low}");

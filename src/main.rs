@@ -58,8 +58,8 @@ Drag\tMove window
 Right drag\tResize window
 Esc\tQuit";
 
-/// Nearest note, with how far off it is in cents when `cents` is set.
-fn hz_to_note(freq: f32, cents: bool) -> String {
+/// Nearest note.
+fn hz_to_note(freq: f32) -> String {
     let n = (12.0 * (freq.max(1.0) / 440.0).log2() + 69.0).max(0.0);
     let n_int = n.round() as i32;
 
@@ -67,13 +67,7 @@ fn hz_to_note(freq: f32, cents: bool) -> String {
         "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
     ][(n_int % 12) as usize];
     let octave = n_int / 12 - 1;
-
-    let off = ((n - n_int as f32) * 100.0).round() as i32;
-    if cents && off != 0 {
-        format!("{note_name}{octave} {off:+}¢")
-    } else {
-        format!("{note_name}{octave}")
-    }
+    format!("{note_name}{octave}")
 }
 
 /// What the cursor points at: the exact frequency of a line near it, or the
@@ -91,12 +85,12 @@ fn readout(ws: &WindowState, paused: bool, mx: i32, my: i32, width: u32) -> Stri
     let (text, db) = match line {
         Some((hz, db)) => {
             let d = view.decimals() + 1;
-            (format!("{hz:.d$} Hz • {}", hz_to_note(hz, true)), db)
+            (format!("{hz:.d$} Hz • {}", hz_to_note(hz)), db)
         }
         None => {
             let d = view.decimals();
             (
-                format!("{cursor_hz:.d$} Hz • {}", hz_to_note(cursor_hz, false)),
+                format!("{cursor_hz:.d$} Hz • {}", hz_to_note(cursor_hz)),
                 ws.engine.db_at(x, y),
             )
         }
