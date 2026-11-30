@@ -12,7 +12,7 @@ use windows::Win32::{
     Media::Audio::{
         AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
         IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
-        WAVEFORMATEXTENSIBLE, eConsole, eRender,
+        WAVEFORMATEXTENSIBLE, eCapture, eConsole, eRender,
     },
     Media::{
         KernelStreaming::WAVE_FORMAT_EXTENSIBLE,
@@ -51,6 +51,7 @@ Ctrl scroll\tZoom time
 Alt scroll\tBrightness
 Right click\tReset view
 L\tLog frequency scale
+M\tMicrophone or desktop audio
 Space\tPause
 T\tKeep on top
 Drag\tMove window
@@ -119,9 +120,9 @@ fn range_labels(ws: &WindowState, width: u32, height: u32) -> Vec<Label> {
     }
     let opacity = 1.0 - age.saturating_sub(RANGE_SHOW).as_secs_f32() / RANGE_FADE.as_secs_f32();
     let y = height as f32 - 8.0;
-    if ws.floor_changed {
+    if let Some(notice) = &ws.notice {
         return vec![Label {
-            text: format!("{:.0} dB", ws.view.floor),
+            text: notice.clone(),
             x: width as f32 / 2.0,
             y,
             anchor: (0.5, 1.0),
@@ -163,7 +164,7 @@ fn change_view(hwnd: HWND, change: impl FnOnce(&mut View, f32, f32)) {
     change(&mut ws.view, x_frac, nyquist);
     if ws.view != before {
         ws.view_changed = Some(Instant::now());
-        ws.floor_changed = ws.view.floor != before.floor;
+        ws.notice = (ws.view.floor != before.floor).then(|| format!("{:.0} dB", ws.view.floor));
     }
 }
 
@@ -193,6 +194,7 @@ unsafe extern "system" fn window_proc(
                     ws.engine.pull(
                         &guard.audio,
                         guard.samples,
+                        guard.stream,
                         guard.sample_rate,
                         width as usize,
                         height as usize,
@@ -428,6 +430,21 @@ unsafe extern "system" fn window_proc(
                     }
                 }
                 VK_L => change_view(hwnd, |view, _, nyquist| view.set_log(!view.log, nyquist)),
+                VK_M => {
+                    let ws_ptr =
+                        unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
+                    if !ws_ptr.is_null() {
+                        let ws = unsafe { &mut *ws_ptr };
+                        let mic = {
+                            let mut guard = ws.state.lock().unwrap();
+                            guard.microphone = !guard.microphone;
+                            guard.microphone
+                        };
+                        let name = if mic { "Microphone" } else { "Desktop audio" };
+                        ws.notice = Some(name.to_string());
+                        ws.view_changed = Some(Instant::now());
+                    }
+                }
                 VK_H => {
                     let ws_ptr =
                         unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
@@ -509,7 +526,9 @@ fn audio_capture_session(state: &Arc<Mutex<AppState>>) -> ResultAny {
     unsafe {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let device: IMMDevice = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
+        let microphone = state.lock().unwrap().microphone;
+        let flow = if microphone { eCapture } else { eRender };
+        let device: IMMDevice = enumerator.GetDefaultAudioEndpoint(flow, eConsole)?;
         let audio_client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
 
         let format = audio_client.GetMixFormat()?;
@@ -536,7 +555,9 @@ fn audio_capture_session(state: &Arc<Mutex<AppState>>) -> ResultAny {
         // so release it immediately after Initialize, including on failure.
         let initialize_result = audio_client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_LOOPBACK,
+            // Desktop audio is what the speakers play, captured on its way
+            // out; a microphone is captured directly.
+            if microphone { 0 } else { AUDCLNT_STREAMFLAGS_LOOPBACK },
             0,
             0,
             format,
@@ -545,12 +566,20 @@ fn audio_capture_session(state: &Arc<Mutex<AppState>>) -> ResultAny {
         CoTaskMemFree(Some(format as *const c_void));
         initialize_result?;
 
-        state.lock().unwrap().sample_rate = sample_rate;
+        {
+            let mut guard = state.lock().unwrap();
+            guard.sample_rate = sample_rate;
+            guard.stream += 1;
+        }
 
         let capture: IAudioCaptureClient = audio_client.GetService()?;
         audio_client.Start()?;
 
         loop {
+            if state.lock().unwrap().microphone != microphone {
+                // Switched source: start a session on the other device.
+                return Ok(());
+            }
             let packet_frames = capture.GetNextPacketSize()?;
             if packet_frames == 0 {
                 Sleep(1);
@@ -615,6 +644,10 @@ struct AppState {
     mouse_x: i32,
     mouse_y: i32,
     is_paused: bool,
+    /// Listening to the microphone instead of desktop audio.
+    microphone: bool,
+    /// Counts capture sessions; each starts a new history.
+    stream: u64,
 }
 
 /// Stored in GWLP_USERDATA. Renderer is only accessed from the UI thread
@@ -625,8 +658,9 @@ struct WindowState {
     engine: Engine,
     view: View,
     view_changed: Option<Instant>,
-    /// Whether the last change was to brightness rather than the range.
-    floor_changed: bool,
+    /// Shown instead of the range after a change that isn't to the range,
+    /// such as brightness or the audio source.
+    notice: Option<String>,
     show_help: bool,
 }
 
@@ -650,6 +684,8 @@ fn run_app() -> ResultAny {
             mouse_x: 0,
             mouse_y: 0,
             is_paused: false,
+            microphone: false,
+            stream: 0,
         }));
 
         let ws = Box::new(WindowState {
@@ -658,7 +694,7 @@ fn run_app() -> ResultAny {
             engine: Engine::new(),
             view: View::new(false, 24000.0),
             view_changed: None,
-            floor_changed: false,
+            notice: None,
             show_help: false,
         });
         window.set_user_data(Box::into_raw(ws) as isize);

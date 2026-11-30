@@ -338,6 +338,8 @@ pub struct Engine {
     /// Recent audio at the full rate and at successive halvings of it.
     levels: Vec<Level>,
     fir: Vec<f32>,
+    /// Which capture session the audio came from.
+    stream: u64,
     lut: Vec<[u8; 4]>,
     pub image: Vec<u8>,
     dirty: bool,
@@ -376,6 +378,7 @@ impl Engine {
             samples: 0,
             levels: (0..LEVELS).map(|_| Level::default()).collect(),
             fir: halving_filter(),
+            stream: 0,
             lut: (0..1024).map(|i| color(i as f32 / 1023.0)).collect(),
             image: Vec::new(),
             dirty: true,
@@ -409,6 +412,7 @@ impl Engine {
         &mut self,
         ring: &[f32],
         total: u64,
+        stream: u64,
         sample_rate: u32,
         width: usize,
         height: usize,
@@ -426,6 +430,16 @@ impl Engine {
         let floor_changed = view.floor != self.view.floor;
         self.view = view;
         let total = total as i64;
+
+        // A new source starts a new history; what came before is silence.
+        if stream != self.stream {
+            self.stream = stream;
+            self.key = None;
+            for (k, level) in self.levels.iter_mut().enumerate() {
+                level.data.clear();
+                level.start = total >> k;
+            }
+        }
 
         if self.key != Some(key) {
             self.key = Some(key);
@@ -828,7 +842,7 @@ mod tests {
             ring[i % AUDIO_LEN] = s;
         }
         let mut engine = Engine::new();
-        engine.pull(&ring, signal.len() as u64, sr, w, h, view);
+        engine.pull(&ring, signal.len() as u64, 0, sr, w, h, view);
         while engine.busy() {
             engine.update(sr);
         }

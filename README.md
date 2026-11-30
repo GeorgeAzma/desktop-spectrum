@@ -16,4 +16,5 @@ Visualize live spectrogram from desktop audio
 - `ALT_SCROLL` brightness
 - `RMB` click to reset view
 - `L` log frequency scale
+- `M` microphone or desktop audio
 - `H` help
