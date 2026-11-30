@@ -40,8 +40,8 @@ const SNAP_PX: f32 = 10.0;
 /// How long the frequency range stays labeled after the view changes.
 const RANGE_SHOW: Duration = Duration::from_millis(1200);
 const RANGE_FADE: Duration = Duration::from_millis(400);
-/// View change per wheel notch.
-const ZOOM_STEP: f32 = 0.85;
+/// View change per wheel notch: four notches halve or double.
+const ZOOM_STEP: f32 = 0.840_896_4;
 const PAN_STEP: f32 = 0.1;
 const FLOOR_STEP_DB: f32 = 5.0;
 
