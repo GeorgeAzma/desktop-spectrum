@@ -20,6 +20,11 @@
 //! components reassign to the same point under all of them; where several
 //! components overlap, or in noise, each reassigns somewhere else. Averaging
 //! them (Xiao & Flandrin, 2007) keeps lines sharp and dissolves the scatter.
+//!
+//! How far the tapers' answers spread for a bin says how sure the point is.
+//! Each point keeps that spread and is drawn as wide as it: tones, glides and
+//! clicks, where the tapers agree, stay sharp lines; noise, where they
+//! disagree, becomes an even haze instead of a scatter of worms.
 
 use rustfft::{Fft, FftPlanner, num_complex::Complex};
 use std::{f32::consts::PI, ops::Range, sync::Arc};
@@ -32,6 +37,11 @@ pub const TAPERS: usize = 2;
 /// negligible beyond it.
 pub const WINDOW_SIGMAS: f32 = 9.0;
 
+/// Spread of the tapers' answers, in window deviations, at which a point's
+/// frequency is trusted about half: a pure tone, glide or click spreads near
+/// zero, noise and overlapping sounds around one.
+pub const AGREEMENT: f32 = 0.3;
+
 /// Energy below this is never visible, so it is not kept.
 const MIN_ENERGY: f32 = 1e-13;
 
@@ -43,6 +53,10 @@ pub struct Point {
     pub dt: f32,
     /// Power where a full-scale sine sums to 1.
     pub energy: f32,
+    /// How far the tapers' answers spread, in window deviations of
+    /// frequency and of time.
+    pub spread_f: f32,
+    pub spread_t: f32,
 }
 
 /// Window tables for one window length. Shared by all threads.
@@ -178,32 +192,53 @@ pub fn analyze(
     let nf = n as f32;
     let bin_hz = sample_rate / nf;
     let nyquist = sample_rate / 2.0;
-    for t in 0..TAPERS {
-        let reach = win.reach_bins(t);
-        let base = t * 3 * count;
-        for (j, k) in bins.clone().enumerate() {
+    let sigma = nf / WINDOW_SIGMAS;
+    let sigma_bins = WINDOW_SIGMAS / (2.0 * PI);
+    for (j, k) in bins.clone().enumerate() {
+        let mut answers = [(0.0f32, 0.0f32, 0.0f32); TAPERS];
+        let mut total = 0.0;
+        let mut valid = true;
+        for t in 0..TAPERS {
+            let base = t * 3 * count;
             let xh = ws.spectra[base + j];
             let power = xh.norm_sqr();
             let energy = power * win.scales[t];
-            if energy < MIN_ENERGY {
+            total += energy;
+            if power <= 0.0 {
                 continue;
             }
             let conj = xh.conj();
             let dt = (ws.spectra[base + count + j] * conj).re / power;
             let dk = -(ws.spectra[base + 2 * count + j] * conj).im / power * nf / (2.0 * PI);
-
             // A real component reassigns within its window's spread in
-            // frequency and within the window's span in time. Farther moves
-            // come from interference and would only scatter noise.
-            if dk.abs() > reach || dt.abs() > nf / 2.0 {
-                continue;
+            // frequency and within the window's span in time.
+            if dk.abs() > win.reach_bins(t) || dt.abs() > nf / 2.0 {
+                valid = false;
             }
-            let hz = (k as f32 + dk) * bin_hz;
-            if !(0.0..=nyquist).contains(&hz) {
-                continue;
-            }
-            out.push(Point { hz, dt, energy });
+            answers[t] = (energy, dk, dt);
         }
+        if total < MIN_ENERGY {
+            continue;
+        }
+        // Where the answers make no sense, the energy stays where it was
+        // measured, as wide as the window sees it.
+        let (mut mk, mut mt, mut sf, mut st) = (0.0, 0.0, 1.0, 1.0);
+        if valid {
+            for &(e, dk, dt) in &answers {
+                mk += e * dk / total;
+                mt += e * dt / total;
+            }
+            let var = |f: &dyn Fn(f32, f32) -> f32| {
+                answers.iter().map(|&(e, dk, dt)| e * f(dk, dt)).sum::<f32>() / total
+            };
+            sf = var(&|dk, _| ((dk - mk) / sigma_bins).powi(2)).sqrt().min(1.0);
+            st = var(&|_, dt| ((dt - mt) / sigma).powi(2)).sqrt().min(1.0);
+        }
+        let mut hz = (k as f32 + mk) * bin_hz;
+        if !(0.0..=nyquist).contains(&hz) {
+            (hz, mt, sf, st) = (k as f32 * bin_hz, 0.0, 1.0, 1.0);
+        }
+        out.push(Point { hz, dt: mt, energy: total, spread_f: sf, spread_t: st });
     }
 }
 
@@ -237,6 +272,8 @@ mod tests {
         let win = Windows::new(frame.len(), &mut FftPlanner::new());
         let mut out = Vec::new();
         analyze(&win, &mut Workspace::new(), frame, sr as f32, 0..frame.len() / 2, &mut out);
+        let strong = out.iter().max_by(|a, b| a.energy.total_cmp(&b.energy)).unwrap();
+        assert!(strong.spread_f < 0.05 && strong.spread_t < 0.05, "clean signal is sure: {strong:?}");
         out
     }
 

@@ -183,12 +183,12 @@ unsafe extern "system" fn window_proc(
                 let ws = unsafe { &mut *ws_ptr };
                 let (width, height) = ws.renderer.pixel_size();
 
-                let (mouse_in_client, paused, mx, my, sample_rate) = {
+                let (mouse_in_client, paused, mx, my) = {
                     let guard = ws.state.lock().unwrap();
                     ws.engine.pull(
                         &guard.audio,
                         guard.samples,
-                        guard.stream,
+                        guard.stream_start,
                         guard.sample_rate,
                         width as usize,
                         height as usize,
@@ -208,11 +208,10 @@ unsafe extern "system" fn window_proc(
                         guard.is_paused,
                         guard.mouse_x,
                         guard.mouse_y,
-                        guard.sample_rate,
                     )
                 }; // mutex released here
 
-                ws.engine.update(sample_rate);
+                ws.engine.update();
                 let text = if mouse_in_client && width > 0 {
                     readout(ws, paused, mx, my, width)
                 } else {
@@ -563,7 +562,7 @@ fn audio_capture_session(state: &Arc<Mutex<AppState>>) -> ResultAny {
         {
             let mut guard = state.lock().unwrap();
             guard.sample_rate = sample_rate;
-            guard.stream += 1;
+            guard.stream_start = guard.samples;
         }
 
         let capture: IAudioCaptureClient = audio_client.GetService()?;
@@ -640,8 +639,9 @@ struct AppState {
     is_paused: bool,
     /// Listening to the microphone instead of desktop audio.
     microphone: bool,
-    /// Counts capture sessions; each starts a new history.
-    stream: u64,
+    /// Sample where the current capture session began; each session starts
+    /// a new history.
+    stream_start: u64,
 }
 
 /// Stored in GWLP_USERDATA. Renderer is only accessed from the UI thread
@@ -679,7 +679,7 @@ fn run_app() -> ResultAny {
             mouse_y: 0,
             is_paused: false,
             microphone: false,
-            stream: 0,
+            stream_start: 0,
         }));
 
         let ws = Box::new(WindowState {

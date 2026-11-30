@@ -11,7 +11,7 @@
 //! and blended by frequency. Each pixel row is a fixed slice of time and each
 //! column a slice of the axis, so the image is never resampled.
 
-use crate::spectrum::{self, Point, WINDOW_SIGMAS, Windows, Workspace, fast_sizes};
+use crate::spectrum::{self, AGREEMENT, Point, WINDOW_SIGMAS, Windows, Workspace, fast_sizes};
 use rustfft::FftPlanner;
 use std::{
     collections::{HashMap, VecDeque},
@@ -35,7 +35,7 @@ const LOG_FLOOR_HZ: f32 = 20.0;
 const MIN_SPAN_HZ: f32 = 2.0;
 const DEFAULT_SECONDS: f32 = 10.0;
 const MIN_SECONDS: f32 = 0.25;
-const MAX_SECONDS: f32 = 60.0;
+const MAX_SECONDS: f32 = 30.0;
 
 /// Window deviation in seconds where it needn't grow: short enough that
 /// pitch glides and vibrato stay sharp.
@@ -161,10 +161,10 @@ impl View {
     }
 }
 
-/// Everything the analysis depends on; a change means analyzing again.
+/// Everything the picture depends on besides the audio. The analysis does
+/// not depend on it, so a change only draws the kept analysis again.
 #[derive(Clone, Copy, PartialEq)]
 struct Key {
-    sample_rate: u32,
     width: usize,
     height: usize,
     lo: f32,
@@ -173,7 +173,36 @@ struct Key {
     seconds: f32,
 }
 
-/// One window length, used for the frequencies where it fits the view.
+/// Energy stored in 16 bits: the top half of an f32, 0.4% precision.
+fn pack(e: f32) -> u16 {
+    (e.to_bits().saturating_add(0x8000) >> 16) as u16
+}
+
+fn unpack(u: u16) -> f32 {
+    f32::from_bits((u as u32) << 16)
+}
+
+/// Energy at a reassigned point, with how sure that point is.
+#[derive(Clone, Copy)]
+struct Piece {
+    hz: f32,
+    /// Time from the frame's center, in the band's samples.
+    dt: i16,
+    energy: u16,
+    /// Spread of the tapers' answers in frequency and time, in 64ths of a
+    /// window deviation.
+    spread_f: u8,
+    spread_t: u8,
+}
+
+/// One analyzed frame of a band, kept so the view can change without
+/// analyzing again.
+struct Frame {
+    center: i64,
+    pieces: Vec<Piece>,
+}
+
+/// One window length, used for the frequencies where it fits.
 struct Band {
     /// Window length in original samples.
     n: usize,
@@ -181,13 +210,20 @@ struct Band {
     decim: usize,
     /// Windows at the reduced rate.
     win: Arc<Windows>,
+    /// Samples between frame centers.
     hop: i64,
-    next_start: i64,
     bins: Range<usize>,
+    bin_hz: f32,
     /// log2 of this length and its shorter and longer neighbours.
     l: f32,
     l_short: f32,
     l_long: f32,
+    /// Analyzed frames, oldest first.
+    frames: VecDeque<Frame>,
+    /// Frame j is centered on sample j·hop. Next frame to analyze as audio
+    /// arrives, and the oldest analyzed or queued.
+    next_j: i64,
+    back_j: i64,
 }
 
 /// Share of a point with ideal window log2 length `l` that a band of length
@@ -210,6 +246,32 @@ impl Band {
     fn weight(&self, l: f32) -> f32 {
         share(l, self.l, self.l_short, self.l_long)
     }
+
+    fn insert(&mut self, frame: Frame) {
+        if self.frames.back().is_none_or(|b| frame.center > b.center) {
+            self.frames.push_back(frame);
+            return;
+        }
+        let i = self.frames.partition_point(|f| f.center < frame.center);
+        if self.frames.get(i).is_some_and(|f| f.center == frame.center) {
+            return;
+        }
+        self.frames.insert(i, frame);
+    }
+}
+
+/// log2 of the window length used at `hz`.
+///
+/// A Gaussian of deviation σ seconds separates tones about 2 deviations of
+/// its spectrum apart, 1/(πσ) Hz. Neighbouring semitones are 5.9% apart, so
+/// below the frequency where that equals 1/(πσ) the window grows as 1/f to
+/// keep them apart. The view plays no part: zooming magnifies.
+fn window_log2(hz: f32, sample_rate: f32) -> f32 {
+    let semitone = 2f32.powf(1.0 / 12.0) - 1.0;
+    let sigma = STEADY_SIGMA.max(1.0 / (PI * semitone * hz.max(1.0))) * sample_rate;
+    (WINDOW_SIGMAS * sigma)
+        .log2()
+        .clamp((MIN_WINDOW as f32).log2(), (MAX_WINDOW as f32).log2())
 }
 
 /// Audio at one sample rate: sample i at data[i - start].
@@ -271,68 +333,140 @@ fn halving_filter() -> Vec<f32> {
     h
 }
 
-/// Read-only state the analysis threads share.
-struct Ctx<'a> {
+/// The grid and the view's geometry, shareable across threads that draw
+/// disjoint rows.
+struct Canvas {
     view: View,
-    width: f32,
-    sample_rate: u32,
+    width: usize,
+    height: usize,
     row_samples: f64,
-    bands: &'a [Band],
-    l_range: (f32, f32),
+    now_row: i64,
+    energy: *mut f32,
+    sharp: *mut f32,
+    hz_sum: *mut f32,
 }
 
-impl Ctx<'_> {
-    /// log2 of the window length used at `hz`.
-    ///
-    /// A Gaussian of deviation σ seconds separates tones about 2 deviations
-    /// of its spectrum apart, 1/(πσ) Hz. Neighbouring semitones are 5.9%
-    /// apart, so below the frequency where that equals 1/(πσ) the window
-    /// grows as 1/f to keep them apart.
-    fn window_log2(&self, hz: f32) -> f32 {
-        let sr = self.sample_rate as f32;
-        let semitone = 2f32.powf(1.0 / 12.0) - 1.0;
-        let sigma = STEADY_SIGMA.max(1.0 / (PI * semitone * hz.max(1.0))) * sr;
-        (WINDOW_SIGMAS * sigma)
-            .log2()
-            .clamp(self.l_range.0, self.l_range.1)
+unsafe impl Send for Canvas {}
+unsafe impl Sync for Canvas {}
+
+impl Canvas {
+    fn slot(&self, row: i64) -> usize {
+        row.rem_euclid(self.height as i64) as usize * self.width
+    }
+
+    /// Tent weights over rows centered at sample time `t` with half-width
+    /// `half` rows (at least one), limited to `rows`.
+    fn tent_rows(&self, t: f64, half: f64, rows: &Range<i64>, out: &mut Vec<(i64, f32)>) {
+        let center = t / self.row_samples - 0.5;
+        tent(center, half, rows.start, rows.end, out);
+    }
+
+    /// Adds energy to pixel (row, col). `sure` is how much of it has a
+    /// trusted frequency, which is what the readout averages.
+    fn add(&self, row: i64, col: i64, e: f32, sure: f32, hz: f32) {
+        let i = self.slot(row) + col as usize;
+        // SAFETY: i is inside the grid, and threads draw disjoint rows.
+        unsafe {
+            *self.energy.add(i) += e;
+            *self.sharp.add(i) += e * sure;
+            *self.hz_sum.add(i) += e * sure * hz;
+        }
+    }
+
+    /// Draws a frame into `rows` (shown rows only). Each piece is a tent as
+    /// wide as its uncertainty: about 2.45 deviations, the half-width of a
+    /// tent with that deviation, and never under a pixel or the gap between
+    /// frames.
+    fn draw(&self, band: &Band, frame: &Frame, rows: &Range<i64>, ty: &mut Vec<(i64, f32)>, tx: &mut Vec<(i64, f32)>) {
+        let w = self.width as f32;
+        let per_row = (band.hop as f64 / self.row_samples) as f32;
+        let gap = (band.hop as f64 / self.row_samples).max(1.0);
+        let d = band.decim as f64;
+        let sigma_t = band.n as f64 / WINDOW_SIGMAS as f64 / self.row_samples;
+        let sigma_hz = band.bin_hz * WINDOW_SIGMAS / (2.0 * PI);
+        let tent_of = 6f32.sqrt();
+        for p in &frame.pieces {
+            let sf = p.spread_f as f32 / 64.0;
+            let st = p.spread_t as f32 / 64.0;
+            let x = self.view.x_of(p.hz, w);
+            let reach_hz = tent_of * sf * sigma_hz;
+            let half_x = if reach_hz > 0.0 {
+                ((self.view.x_of(p.hz + reach_hz, w) - self.view.x_of((p.hz - reach_hz).max(0.0), w)) / 2.0).max(1.0)
+            } else {
+                1.0
+            };
+            if x + half_x < 0.0 || x - half_x > w {
+                continue;
+            }
+            let half_y = (tent_of as f64 * st as f64 * sigma_t).max(gap);
+            self.tent_rows(frame.center as f64 + p.dt as f64 * d, half_y, rows, ty);
+            if ty.is_empty() {
+                continue;
+            }
+            tent((x - 0.5) as f64, half_x as f64, 0, self.width as i64, tx);
+            let e = unpack(p.energy) * per_row;
+            let sure = (-(sf * sf + st * st) / (2.0 * AGREEMENT * AGREEMENT)).exp();
+            for &(r, wr) in ty.iter() {
+                for &(c, wc) in tx.iter() {
+                    self.add(r, c, e * wr * wc, sure, p.hz);
+                }
+            }
+        }
     }
 }
 
-/// Energy moved onto the grid.
-struct Deposit {
-    /// Row coordinate: row r spans [r, r+1).
-    y: f64,
-    x: f32,
-    /// Half-width in rows of the time spread.
-    spread: f32,
-    energy: f32,
-    hz: f32,
+/// Weights of a tent centered at `center` with half-width `half` (at least
+/// one) over integer positions in `lo..hi`, normalized over the whole tent.
+fn tent(center: f64, half: f64, lo: i64, hi: i64, out: &mut Vec<(i64, f32)>) {
+    out.clear();
+    let half = half.max(1.0);
+    let first = (center - half).ceil() as i64;
+    let last = (center + half).floor() as i64;
+    let mut full = 0.0;
+    for i in first..=last {
+        let w = 1.0 - ((i as f64 - center) / half).abs();
+        if w <= 0.0 {
+            continue;
+        }
+        full += w;
+        if (lo..hi).contains(&i) {
+            out.push((i, w as f32));
+        }
+    }
+    if full > 0.0 {
+        out.iter_mut().for_each(|w| w.1 /= full as f32);
+    }
 }
 
 pub struct Engine {
     planner: FftPlanner<f32>,
     windows: HashMap<usize, Arc<Windows>>,
+    /// Sample rate the bands were laid out for; 0 before any audio.
+    sample_rate: u32,
+    bands: Vec<Band>,
+    /// Frames to analyze, newest first: band, frame index.
+    jobs: VecDeque<(usize, i64)>,
+    /// Recent audio at the full rate and at successive halvings of it.
+    levels: Vec<Level>,
+    fir: Vec<f32>,
+    /// Sample where the current capture session began; audio before it
+    /// belongs to another source.
+    stream_start: u64,
+    samples: i64,
+
     key: Option<Key>,
     view: View,
     width: usize,
     height: usize,
     row_samples: i64,
-    bands: Vec<Band>,
-    /// Frames to analyze, newest first: band, first sample.
-    jobs: VecDeque<(usize, i64)>,
-    /// Per pixel, `height` rows indexed by row % height: power, power-weighted
-    /// frequency, and brightness 0..1.
+    /// Per pixel, `height` rows indexed by row % height: power, the part of
+    /// it that is sharp, sharp power times its frequency, and brightness 0..1.
     energy: Vec<f32>,
+    sharp: Vec<f32>,
     hz_sum: Vec<f32>,
     level: Vec<f32>,
     /// Row holding the newest sample; shown at the top.
     now_row: i64,
-    samples: i64,
-    /// Recent audio at the full rate and at successive halvings of it.
-    levels: Vec<Level>,
-    fir: Vec<f32>,
-    /// Which capture session the audio came from.
-    stream: u64,
     lut: Vec<[u8; 4]>,
     pub image: Vec<u8>,
     dirty: bool,
@@ -357,21 +491,23 @@ impl Engine {
         Self {
             planner: FftPlanner::new(),
             windows: HashMap::new(),
+            sample_rate: 0,
+            bands: Vec::new(),
+            jobs: VecDeque::new(),
+            levels: (0..LEVELS).map(|_| Level::default()).collect(),
+            fir: halving_filter(),
+            stream_start: 0,
+            samples: 0,
             key: None,
             view: View::new(false, 24000.0),
             width: 0,
             height: 0,
             row_samples: 1,
-            bands: Vec::new(),
-            jobs: VecDeque::new(),
             energy: Vec::new(),
+            sharp: Vec::new(),
             hz_sum: Vec::new(),
             level: Vec::new(),
             now_row: -1,
-            samples: 0,
-            levels: (0..LEVELS).map(|_| Level::default()).collect(),
-            fir: halving_filter(),
-            stream: 0,
             lut: (0..1024).map(|i| color(i as f32 / 1023.0)).collect(),
             image: Vec::new(),
             dirty: true,
@@ -386,16 +522,20 @@ impl Engine {
         row <= self.now_row && row > self.now_row - self.height as i64 && row >= 0
     }
 
-    fn ctx(&self, sample_rate: u32) -> Ctx<'_> {
-        let ls = (MIN_WINDOW as f32).log2();
-        let ll = (MAX_WINDOW as f32).log2();
-        Ctx {
+    fn shown_rows(&self) -> Range<i64> {
+        (self.now_row - self.height as i64 + 1).max(0)..self.now_row + 1
+    }
+
+    fn canvas(&mut self) -> Canvas {
+        Canvas {
             view: self.view,
-            width: self.width as f32,
-            sample_rate,
+            width: self.width,
+            height: self.height,
             row_samples: self.row_samples as f64,
-            bands: &self.bands,
-            l_range: (ls, ll),
+            now_row: self.now_row,
+            energy: self.energy.as_mut_ptr(),
+            sharp: self.sharp.as_mut_ptr(),
+            hz_sum: self.hz_sum.as_mut_ptr(),
         }
     }
 
@@ -405,14 +545,52 @@ impl Engine {
         &mut self,
         ring: &[f32],
         total: u64,
-        stream: u64,
+        stream_start: u64,
         sample_rate: u32,
         width: usize,
         height: usize,
         view: View,
     ) {
+        let total = total as i64;
+
+        // A new source starts a new history; what came before is silence.
+        let oldest_in_ring = total - AUDIO_LEN as i64;
+        let have = self.levels[0].end();
+        let restart = stream_start != self.stream_start || sample_rate != self.sample_rate;
+        if restart || have > total || have < oldest_in_ring {
+            let from = (total - (MAX_SECONDS * sample_rate as f32) as i64).max(stream_start as i64);
+            for (k, level) in self.levels.iter_mut().enumerate() {
+                level.data.clear();
+                level.start = from >> k;
+            }
+        }
+        for i in self.levels[0].end()..total {
+            let s = if i < 0 || i < oldest_in_ring { 0.0 } else { ring[i as usize % AUDIO_LEN] };
+            self.levels[0].data.push(s);
+        }
+        for k in 1..LEVELS {
+            let (parents, rest) = self.levels.split_at_mut(k);
+            rest[0].extend_from(&parents[k - 1], &self.fir);
+        }
+        // Keep enough audio to analyze the longest history again.
+        let keep_from =
+            (total - (MAX_SECONDS * sample_rate as f32) as i64 - 2 * MAX_WINDOW as i64).max(0);
+        if keep_from - self.levels[0].start > (AUDIO_LEN / 4) as i64 {
+            for (k, level) in self.levels.iter_mut().enumerate() {
+                let excess = ((keep_from >> k) - level.start).clamp(0, level.data.len() as i64);
+                level.data.drain(..excess as usize);
+                level.start += excess;
+            }
+        }
+        self.samples = total;
+        if restart {
+            self.stream_start = stream_start;
+            self.sample_rate = sample_rate;
+            self.plan_bands();
+            self.key = None;
+        }
+
         let key = Key {
-            sample_rate,
             width,
             height,
             lo: view.lo,
@@ -422,84 +600,29 @@ impl Engine {
         };
         let floor_changed = view.floor != self.view.floor;
         self.view = view;
-        let total = total as i64;
-
-        // A new source starts a new history; what came before is silence.
-        if stream != self.stream {
-            self.stream = stream;
-            self.key = None;
-            for (k, level) in self.levels.iter_mut().enumerate() {
-                level.data.clear();
-                level.start = total >> k;
-            }
-        }
-
         if self.key != Some(key) {
             self.key = Some(key);
             self.width = width;
             self.height = height.max(1);
-            self.samples = total;
-            self.plan(sample_rate);
-        } else if floor_changed {
-            self.relevel(self.now_row - self.height as i64 + 1, self.now_row);
-        }
-
-        // Keep enough audio to analyze the longest history again.
-        let keep_from =
-            (total - (MAX_SECONDS * sample_rate as f32) as i64 - 2 * MAX_WINDOW as i64).max(0);
-        let oldest_in_ring = total - AUDIO_LEN as i64;
-        let have = self.levels[0].end();
-        if have > total || have < oldest_in_ring {
-            for (k, level) in self.levels.iter_mut().enumerate() {
-                level.data.clear();
-                level.start = keep_from >> k;
+            self.redraw();
+        } else {
+            self.advance();
+            if floor_changed {
+                let rows = self.shown_rows();
+                self.relevel(rows.start, self.now_row);
             }
         }
-        for i in self.levels[0].end()..total {
-            let s = if i < 0 || i < oldest_in_ring {
-                0.0
-            } else {
-                ring[i as usize % AUDIO_LEN]
-            };
-            self.levels[0].data.push(s);
-        }
-        for k in 1..LEVELS {
-            let (parents, rest) = self.levels.split_at_mut(k);
-            rest[0].extend_from(&parents[k - 1], &self.fir);
-        }
-        if keep_from - self.levels[0].start > (AUDIO_LEN / 4) as i64 {
-            for (k, level) in self.levels.iter_mut().enumerate() {
-                let excess = ((keep_from >> k) - level.start).clamp(0, level.data.len() as i64);
-                level.data.drain(..excess as usize);
-                level.start += excess;
-            }
-        }
-
-        self.advance(total);
+        self.queue_jobs();
     }
 
-    /// Lays out bands for the current view and queues the whole history.
-    fn plan(&mut self, sample_rate: u32) {
-        let (w, h) = (self.width, self.height);
-        self.energy = vec![0.0; w * h];
-        self.hz_sum = vec![0.0; w * h];
-        self.level = vec![0.0; w * h];
-        self.jobs.clear();
+    /// Lays out bands over the whole spectrum for the sample rate.
+    fn plan_bands(&mut self) {
         self.bands.clear();
-        self.dirty = true;
-        self.row_samples = ((self.view.seconds * sample_rate as f32 / h as f32).round() as i64).max(1);
-        self.now_row = (self.samples - 1).div_euclid(self.row_samples);
-        if w == 0 {
-            return;
-        }
-
-        // Ideal window length at every column.
-        let ideal: Vec<f32> = {
-            let ctx = self.ctx(sample_rate);
-            (0..w)
-                .map(|x| ctx.window_log2(self.view.hz_at(x as f32 + 0.5, w as f32)))
-                .collect()
-        };
+        self.jobs.clear();
+        let sr = self.sample_rate as f32;
+        let nyquist = sr / 2.0;
+        let grid: Vec<f32> = (0..=512).map(|i| 10.0 * (nyquist / 10.0).powf(i as f32 / 512.0)).collect();
+        let ideal: Vec<f32> = grid.iter().map(|&hz| window_log2(hz, sr)).collect();
         let lmin = ideal.iter().copied().fold(f32::INFINITY, f32::min);
         let lmax = ideal.iter().copied().fold(f32::NEG_INFINITY, f32::max);
 
@@ -507,46 +630,31 @@ impl Engine {
         let nearest = |l: f32| {
             *sizes
                 .iter()
-                .min_by(|a, b| {
-                    ((**a as f32).log2() - l)
-                        .abs()
-                        .total_cmp(&((**b as f32).log2() - l).abs())
-                })
+                .min_by(|a, b| ((**a as f32).log2() - l).abs().total_cmp(&((**b as f32).log2() - l).abs()))
                 .unwrap()
         };
-        let mut lengths = Vec::new();
-        if lmax - lmin < 0.05 {
-            lengths.push(nearest((lmin + lmax) / 2.0));
-        } else {
-            let mut n = *sizes
-                .iter()
-                .rev()
-                .find(|&&s| (s as f32).log2() <= lmin)
-                .unwrap_or(&sizes[0]);
+        // The shortest band is at least as long as asked, so it alone covers
+        // everything above the bass.
+        let mut n = *sizes.iter().find(|&&s| (s as f32).log2() >= lmin - 1e-4).unwrap_or(&MAX_WINDOW);
+        let mut lengths = vec![n];
+        while (n as f32).log2() < lmax - 0.01 && n < MAX_WINDOW {
+            n = nearest((n as f32 * BAND_STEP).log2()).max(n + 2).min(MAX_WINDOW);
             lengths.push(n);
-            while ((n as f32).log2()) < lmax && n < MAX_WINDOW {
-                let next = nearest((n as f32 * BAND_STEP).log2()).max(n + 2);
-                n = next.min(MAX_WINDOW);
-                lengths.push(n);
-            }
         }
         let ls: Vec<f32> = lengths.iter().map(|&n| (n as f32).log2()).collect();
-
         let bin_reach = 4.0 * WINDOW_SIGMAS / (2.0 * PI) * ((2 * spectrum::TAPERS - 1) as f32).sqrt();
-        let oldest_row = self.now_row - h as i64 + 1;
+
         for (i, &n) in lengths.iter().enumerate() {
             let l = ls[i];
             let l_short = if i > 0 { ls[i - 1] } else { f32::NEG_INFINITY };
             let l_long = ls.get(i + 1).copied().unwrap_or(f32::INFINITY);
-            // Frequencies where this band counts, widened by a pixel.
-            let used: Vec<usize> = (0..w).filter(|&x| share(ideal[x], l, l_short, l_long) > 0.0).collect();
+            let used: Vec<usize> = (0..grid.len()).filter(|&g| share(ideal[g], l, l_short, l_long) > 0.0).collect();
             let (Some(&first), Some(&last)) = (used.first(), used.last()) else {
                 continue;
             };
-            let sr = sample_rate as f32;
+            let f0 = if first == 0 { 0.0 } else { grid[first - 1] };
+            let f1 = if last + 1 >= grid.len() { nyquist } else { grid[last + 1] };
             let bin_hz = sr / n as f32;
-            let f0 = self.view.hz_at(first as f32 - 1.0, w as f32).max(0.0);
-            let f1 = self.view.hz_at(last as f32 + 2.0, w as f32);
             let lo_bin = (f0 / bin_hz - bin_reach).floor().max(1.0) as usize;
             let hi_bin = (f1 / bin_hz + bin_reach).ceil() as usize + 1;
 
@@ -568,126 +676,189 @@ impl Engine {
                 .or_insert_with(|| Arc::new(Windows::new(nd, &mut self.planner)))
                 .clone();
 
-            // A frame per row keeps steady tones unbroken and puts each onset
-            // in its own row; frames at most 1.5 deviations apart leave no
-            // audio unseen.
-            let sigma = n as f32 / WINDOW_SIGMAS;
-            let hop = (self.row_samples as f32).min(1.5 * sigma) as i64;
-            let hop = (hop / decim as i64).max(1) * decim as i64;
-
-            // Frames whose energy can reach the oldest shown row.
-            let half = n as i64 / 2;
-            let oldest_time = oldest_row * self.row_samples;
-            let j0 = (oldest_time - half).div_euclid(hop);
+            // Frames half a deviation apart sample the window's own time
+            // detail; finer would add nothing, coarser would miss onsets.
+            let hop = ((n as f32 / WINDOW_SIGMAS / 2.0) as i64 / decim as i64).max(1) * decim as i64;
+            let j = (self.samples - n as i64 / 2).div_euclid(hop) + 1;
             self.bands.push(Band {
                 n,
                 decim,
                 win,
                 hop,
-                next_start: j0 * hop - half,
                 bins: lo_bin..hi_bin.min(nd / 2),
+                bin_hz,
                 l,
                 l_short,
                 l_long,
+                frames: VecDeque::new(),
+                next_j: j,
+                back_j: j,
             });
         }
-        self.queue_new_frames();
     }
 
-    /// Queues frames whose audio has fully arrived, newest at the front.
-    fn queue_new_frames(&mut self) {
+    /// Queues frames whose audio has arrived, newest first, then older ones
+    /// the shown history still lacks; drops frames scrolled out of it.
+    fn queue_jobs(&mut self) {
+        if self.key.is_none() {
+            return;
+        }
+        let oldest_time = self.shown_rows().start * self.row_samples;
+        let audio_from = self.levels[0].start;
         for (b, band) in self.bands.iter_mut().enumerate() {
-            let n = band.n as i64;
+            let half = band.n as i64 / 2;
             let level = &self.levels[band.decim.trailing_zeros() as usize];
             let ready = self.samples.min(level.end() * band.decim as i64);
-            while band.next_start + n <= ready {
-                self.jobs.push_front((b, band.next_start));
-                band.next_start += band.hop;
+            while band.next_j * band.hop + half <= ready {
+                self.jobs.push_front((b, band.next_j));
+                band.next_j += 1;
+            }
+            // Oldest center whose energy can still reach a shown row.
+            let needed = oldest_time - half - band.hop;
+            let min_center = needed.max(audio_from - half);
+            while (band.back_j - 1) * band.hop >= min_center {
+                band.back_j -= 1;
+                self.jobs.push_back((b, band.back_j));
+            }
+            while band.frames.front().is_some_and(|f| f.center < needed - band.hop) {
+                band.frames.pop_front();
+            }
+            if let Some(front) = band.frames.front() {
+                band.back_j = band.back_j.max(front.center / band.hop).min(band.next_j);
             }
         }
     }
 
-    /// Scrolls to `total` samples, clearing rows that come into view.
-    fn advance(&mut self, total: i64) {
-        if total == self.samples && self.bands.iter().all(|b| b.next_start + (b.n as i64) > total) {
+    /// Scrolls to the newest sample, clearing rows that come into view.
+    fn advance(&mut self) {
+        let new_now = (self.samples - 1).div_euclid(self.row_samples);
+        if new_now == self.now_row {
             return;
         }
-        self.samples = total;
-        let new_now = (total - 1).div_euclid(self.row_samples);
-        let h = self.height as i64;
-        for row in (self.now_row + 1).max(new_now - h + 1)..=new_now {
+        let w = self.width;
+        for row in (self.now_row + 1).max(new_now - self.height as i64 + 1)..=new_now {
             let s = self.slot(row);
-            let w = self.width;
             self.energy[s..s + w].fill(0.0);
+            self.sharp[s..s + w].fill(0.0);
             self.hz_sum[s..s + w].fill(0.0);
             self.level[s..s + w].fill(0.0);
         }
-        if new_now != self.now_row {
-            self.dirty = true;
-        }
         self.now_row = new_now;
-        self.queue_new_frames();
+        self.dirty = true;
+    }
+
+    /// Draws every kept frame for the current view.
+    fn redraw(&mut self) {
+        let (w, h) = (self.width, self.height);
+        self.energy = vec![0.0; w * h];
+        self.sharp = vec![0.0; w * h];
+        self.hz_sum = vec![0.0; w * h];
+        self.level = vec![0.0; w * h];
+        self.dirty = true;
+        let sr = self.sample_rate.max(1) as f32;
+        self.row_samples = ((self.view.seconds * sr / h as f32).round() as i64).max(1);
+        self.now_row = (self.samples - 1).div_euclid(self.row_samples);
+        if w == 0 {
+            return;
+        }
+        let canvas = self.canvas();
+        let rows = self.shown_rows();
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let per = ((rows.end - rows.start) as usize).div_ceil(threads).max(1) as i64;
+        let bands = &self.bands;
+        let row_samples = self.row_samples;
+        std::thread::scope(|scope| {
+            for t in 0..threads as i64 {
+                let stripe = (rows.start + t * per)..(rows.start + (t + 1) * per).min(rows.end);
+                if stripe.is_empty() {
+                    continue;
+                }
+                let canvas = &canvas;
+                scope.spawn(move || {
+                    let (mut ty, mut tx) = (Vec::new(), Vec::new());
+                    for band in bands {
+                        let reach = band.n as i64 / 2 + band.hop;
+                        let t0 = stripe.start * row_samples - reach;
+                        let t1 = stripe.end * row_samples + reach;
+                        let i0 = band.frames.partition_point(|f| f.center < t0);
+                        let i1 = band.frames.partition_point(|f| f.center <= t1);
+                        for frame in band.frames.range(i0..i1) {
+                            canvas.draw(band, frame, &stripe, &mut ty, &mut tx);
+                        }
+                    }
+                });
+            }
+        });
+        self.relevel(rows.start, self.now_row);
     }
 
     pub fn busy(&self) -> bool {
         !self.jobs.is_empty()
     }
 
-    /// Analyzes queued frames for up to the time budget.
-    pub fn update(&mut self, sample_rate: u32) {
+    /// Analyzes queued frames for up to the time budget, drawing and keeping
+    /// each.
+    pub fn update(&mut self) {
         let started = Instant::now();
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
         let mut first_row = i64::MAX;
+        let (mut ty, mut tx) = (Vec::new(), Vec::new());
         while !self.jobs.is_empty() && started.elapsed() < BUDGET {
             let take = self.jobs.len().min(threads * 4);
             let batch: Vec<(usize, i64)> = self.jobs.drain(..take).collect();
-            let deposits = self.analyze_batch(&batch, sample_rate, threads);
-            first_row = first_row.min(self.deposit(&deposits));
+            let frames = self.analyze_batch(&batch, threads);
+            if self.width > 0 {
+                let canvas = self.canvas();
+                let rows = self.shown_rows();
+                for (b, frame) in &frames {
+                    canvas.draw(&self.bands[*b], frame, &rows, &mut ty, &mut tx);
+                    let reach = (self.bands[*b].n as i64 / 2 + self.bands[*b].hop) / self.row_samples + 1;
+                    first_row = first_row.min(frame.center / self.row_samples - reach);
+                }
+            }
+            for (b, frame) in frames {
+                self.bands[b].insert(frame);
+            }
         }
         if first_row != i64::MAX {
             self.relevel(first_row, self.now_row);
         }
     }
 
-    fn analyze_batch(&self, batch: &[(usize, i64)], sample_rate: u32, threads: usize) -> Vec<Deposit> {
-        let ctx = self.ctx(sample_rate);
+    fn analyze_batch(&self, batch: &[(usize, i64)], threads: usize) -> Vec<(usize, Frame)> {
+        let sr = self.sample_rate as f32;
+        let bands = &self.bands;
         let levels = &self.levels;
         let work = |tid: usize, step: usize| {
             let mut ws = Workspace::new();
             let mut points: Vec<Point> = Vec::new();
-            let mut frame = Vec::new();
+            let mut samples = Vec::new();
             let mut out = Vec::new();
-            for &(b, start) in batch.iter().skip(tid).step_by(step) {
-                let band = &ctx.bands[b];
-                let n = band.n;
+            for &(b, j) in batch.iter().skip(tid).step_by(step) {
+                let band = &bands[b];
                 let d = band.decim as i64;
+                let center = j * band.hop;
+                let s0 = (center - band.n as i64 / 2) / d;
                 let level = &levels[band.decim.trailing_zeros() as usize];
-                let s0 = start / d;
-                frame.clear();
-                frame.extend((0..band.win.n as i64).map(|i| level.get(s0 + i)));
+                samples.clear();
+                samples.extend((0..band.win.n as i64).map(|i| level.get(s0 + i)));
                 points.clear();
-                let rate = sample_rate as f32 / band.decim as f32;
-                spectrum::analyze(&band.win, &mut ws, &frame, rate, band.bins.clone(), &mut points);
-                let center = (start + n as i64 / 2) as f64;
-                let per_row = band.hop as f32 / ctx.row_samples as f32;
-                let spread = per_row.max(1.0);
+                spectrum::analyze(&band.win, &mut ws, &samples, sr / d as f32, band.bins.clone(), &mut points);
+                let q = |v: f32| (v * 64.0).round().clamp(0.0, 255.0) as u8;
+                let mut frame = Frame { center, pieces: Vec::with_capacity(points.len()) };
                 for p in &points {
-                    let share = band.weight(ctx.window_log2(p.hz));
-                    if share <= 0.0 {
-                        continue;
+                    let e = p.energy * band.weight(window_log2(p.hz, sr));
+                    if e > 0.0 {
+                        frame.pieces.push(Piece {
+                            hz: p.hz,
+                            dt: p.dt.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16,
+                            energy: pack(e),
+                            spread_f: q(p.spread_f),
+                            spread_t: q(p.spread_t),
+                        });
                     }
-                    let x = ctx.view.x_of(p.hz, ctx.width) - 0.5;
-                    if !(-1.0..ctx.width).contains(&x) {
-                        continue;
-                    }
-                    out.push(Deposit {
-                        y: (center + p.dt as f64 * d as f64) / ctx.row_samples,
-                        x,
-                        spread,
-                        energy: p.energy * share * per_row,
-                        hz: p.hz,
-                    });
                 }
+                out.push((b, frame));
             }
             out
         };
@@ -701,53 +872,13 @@ impl Engine {
         })
     }
 
-    /// Adds deposits to the grid; returns the oldest row touched.
-    fn deposit(&mut self, deposits: &[Deposit]) -> i64 {
-        let w = self.width;
-        let mut first_row = i64::MAX;
-        for d in deposits {
-            // Tent over rows: one row wide at least, wider when frames are
-            // further apart than rows, so steady tones stay unbroken.
-            let center = d.y - 0.5;
-            let hw = d.spread as f64;
-            let r0 = (center - hw).ceil() as i64;
-            let r1 = (center + hw).floor() as i64;
-            let mut total = 0.0;
-            for r in r0..=r1 {
-                total += 1.0 - ((r as f64 - center) / hw).abs();
-            }
-            if total <= 0.0 {
-                continue;
-            }
-            let x0 = d.x.floor();
-            let fx = d.x - x0;
-            let x0 = x0 as isize;
-            for r in r0..=r1 {
-                if !self.row_shown(r) {
-                    continue;
-                }
-                let wy = ((1.0 - ((r as f64 - center) / hw).abs()) / total) as f32;
-                if wy <= 0.0 {
-                    continue;
-                }
-                first_row = first_row.min(r);
-                let s = self.slot(r);
-                for (col, wx) in [(x0, 1.0 - fx), (x0 + 1, fx)] {
-                    if col >= 0 && (col as usize) < w {
-                        let e = d.energy * wx * wy;
-                        self.energy[s + col as usize] += e;
-                        self.hz_sum[s + col as usize] += e * d.hz;
-                    }
-                }
-            }
-        }
-        first_row
-    }
-
     fn relevel(&mut self, first: i64, last: i64) {
+        if self.width == 0 {
+            return;
+        }
         let w = self.width;
         let floor = self.view.floor;
-        for row in first.max(self.now_row - self.height as i64 + 1)..=last {
+        for row in first.max(self.shown_rows().start)..=last {
             let s = self.slot(row);
             for i in s..s + w {
                 self.level[i] = level(self.energy[i], floor);
@@ -771,8 +902,11 @@ impl Engine {
 
     /// The strongest line between columns `x0` and `x1` at row `y`, as its
     /// exact frequency and level in dB. Each pixel keeps the power-weighted
-    /// mean frequency of what landed in it, so this is finer than a pixel.
+    /// frequency of the sharp energy in it, so this is finer than a pixel.
     pub fn line_near(&self, y: f32, x0: f32, x1: f32) -> Option<(f32, f32)> {
+        if self.width == 0 {
+            return None;
+        }
         let row = self.row_at(y);
         let rows: Vec<i64> = (row - 1..=row + 1).filter(|&r| self.row_shown(r)).collect();
         if rows.is_empty() {
@@ -780,23 +914,24 @@ impl Engine {
         }
         let c0 = (x0.floor().max(0.0) as usize).min(self.width - 1);
         let c1 = (x1.ceil().max(0.0) as usize).min(self.width - 1);
-        let column = |c: usize| -> (f32, f32) {
-            rows.iter().fold((0.0, 0.0), |(e, h), &r| {
+        let column = |c: usize| -> (f32, f32, f32) {
+            rows.iter().fold((0.0, 0.0, 0.0), |(e, sh, h), &r| {
                 let i = self.slot(r) + c;
-                (e + self.energy[i], h + self.hz_sum[i])
+                (e + self.energy[i], sh + self.sharp[i], h + self.hz_sum[i])
             })
         };
-        let peak = (c0..=c1).max_by(|&a, &b| column(a).0.total_cmp(&column(b).0))?;
-        let (mut e, mut h) = (0.0, 0.0);
+        let peak = (c0..=c1).max_by(|&a, &b| column(a).1.total_cmp(&column(b).1))?;
+        let (mut e, mut sh, mut h) = (0.0, 0.0, 0.0);
         for c in peak.saturating_sub(1)..=(peak + 1).min(self.width - 1) {
-            let (ce, ch) = column(c);
+            let (ce, csh, ch) = column(c);
             e += ce;
+            sh += csh;
             h += ch;
         }
-        if e <= 0.0 {
+        if sh <= 0.0 {
             return None;
         }
-        Some((h / e, 10.0 * (e / rows.len() as f32).log10()))
+        Some((h / sh, 10.0 * (e / rows.len() as f32).log10()))
     }
 
     /// Redraws `image` if anything changed. Returns whether it did.
@@ -837,7 +972,7 @@ mod tests {
         let mut engine = Engine::new();
         engine.pull(&ring, signal.len() as u64, 0, sr, w, h, view);
         while engine.busy() {
-            engine.update(sr);
+            engine.update();
         }
         engine.compose();
         engine
@@ -862,6 +997,26 @@ mod tests {
         assert!((db + 20.0).abs() < 2.0, "{db}");
         let (low, _) = e.line_near(y, x(440.0) - 3.0, x(440.0) + 3.0).unwrap();
         assert!((low - 440.0).abs() < 0.2, "{low}");
+    }
+
+    #[test]
+    fn live_packets_draw() {
+        let sr = 48000;
+        let mut ring = vec![0.0; AUDIO_LEN];
+        let mut engine = Engine::new();
+        let view = View::new(false, 24000.0);
+        let mut total = 0usize;
+        for _ in 0..300 {
+            for _ in 0..480 {
+                ring[total % AUDIO_LEN] = 0.1 * (2.0 * PI * 440.0 * total as f32 / sr as f32).sin();
+                total += 1;
+            }
+            engine.pull(&ring, total as u64, 0, sr, 400, 300, view);
+            engine.update();
+        }
+        engine.compose();
+        let lit = engine.energy.iter().filter(|&&e| e > 1e-6).count();
+        assert!(lit > 100, "lit pixels {lit}, frames {:?}", engine.bands.iter().map(|b| (b.frames.len(), b.next_j, b.back_j)).collect::<Vec<_>>());
     }
 
     /// Renders the f32 mono 48 kHz file in SPECTRUM_RAW to SPECTRUM_OUT as
@@ -890,7 +1045,7 @@ mod tests {
         let e = render(&signal, sr, w, h, view);
         eprintln!(
             "bands {:?} in {:?}",
-            e.bands.iter().map(|b| (b.n, b.decim, b.hop)).collect::<Vec<_>>(),
+            e.bands.iter().map(|b| (b.n, b.decim, b.hop, b.frames.iter().map(|f| f.pieces.len()).sum::<usize>())).collect::<Vec<_>>(),
             started.elapsed()
         );
         let mut ppm = format!("P6 {w} {h} 255\n").into_bytes();
@@ -898,5 +1053,30 @@ mod tests {
             ppm.extend([px[2], px[1], px[0]]);
         }
         std::fs::write(std::env::var("SPECTRUM_OUT").unwrap(), ppm).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+
+    #[test]
+    fn log_zoom_keeps_cursor_and_round_trips() {
+        let start = View::new(true, 24000.0);
+        let mut v = start;
+        let w = 1000.0;
+        let under = v.hz_at(300.0, w);
+        for _ in 0..6 {
+            v.zoom(0.3, 0.85, 24000.0);
+            assert!((v.hz_at(300.0, w) / under - 1.0).abs() < 1e-3, "{} vs {under}", v.hz_at(300.0, w));
+        }
+        for _ in 0..6 {
+            v.zoom(0.3, 1.0 / 0.85, 24000.0);
+        }
+        assert!((v.lo / start.lo - 1.0).abs() < 1e-3 && (v.hi / start.hi - 1.0).abs() < 1e-3, "{v:?}");
+        v.zoom(0.5, 0.5, 24000.0);
+        let span = (v.hi / v.lo).ln();
+        v.pan(0.25, 24000.0);
+        assert!(((v.hi / v.lo).ln() / span - 1.0).abs() < 1e-3, "pan kept span {v:?}");
     }
 }
