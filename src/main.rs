@@ -24,11 +24,12 @@ use windows::Win32::{
 
 mod raster;
 mod renderer;
+mod resample;
 mod spectrum;
 mod window;
 
 use raster::{AUDIO_LEN, Engine, View};
-use renderer::{D2DRenderer, Label};
+use renderer::{D2DRenderer, HelpRow, Input, Label};
 use window::Window;
 
 pub type ResultAny<T = ()> = color_eyre::Result<T>;
@@ -45,18 +46,26 @@ const ZOOM_STEP: f32 = 0.840_896_4;
 const PAN_STEP: f32 = 0.1;
 const FLOOR_STEP_DB: f32 = 5.0;
 
-const HELP: &str = "Scroll\tZoom frequencies
-Shift scroll\tMove along frequencies
-Ctrl scroll\tZoom time
-Alt scroll\tBrightness
-Right click\tReset view
-L\tLog frequency scale
-M\tMicrophone or desktop audio
-Space\tPause
-T\tKeep on top
-Drag\tMove window
-Right drag\tResize window
-Esc\tQuit";
+/// What each input does, for the help panel.
+fn help_rows() -> Vec<HelpRow> {
+    use Input::*;
+    let row = |inputs: Vec<Input>, text| HelpRow { inputs, text };
+    vec![
+        row(vec![Wheel], "Zoom frequencies"),
+        row(vec![Key("Shift"), Wheel], "Move along frequencies"),
+        row(vec![Key("Ctrl"), Wheel], "Zoom time"),
+        row(vec![Key("Alt"), Wheel], "Brightness"),
+        row(vec![Key("["), Key("]")], "Sharper in time or in frequency"),
+        row(vec![RightButton], "Reset view"),
+        row(vec![Key("L")], "Log frequency scale"),
+        row(vec![Key("M")], "Microphone or desktop audio"),
+        row(vec![Key("Space")], "Pause"),
+        row(vec![Key("T")], "Keep on top"),
+        row(vec![LeftButton, Drag], "Move window"),
+        row(vec![RightButton, Drag], "Resize window"),
+        row(vec![Key("Esc")], "Quit"),
+    ]
+}
 
 /// Nearest note.
 fn hz_to_note(freq: f32) -> String {
@@ -121,7 +130,6 @@ fn range_labels(ws: &WindowState, width: u32, height: u32) -> Vec<Label> {
             y,
             anchor: (0.5, 1.0),
             opacity,
-            panel: false,
         }];
     }
     let d = ws.view.decimals();
@@ -136,7 +144,6 @@ fn range_labels(ws: &WindowState, width: u32, height: u32) -> Vec<Label> {
         y,
         anchor: (ax, 1.0),
         opacity,
-        panel: false,
     })
     .collect()
 }
@@ -158,7 +165,14 @@ fn change_view(hwnd: HWND, change: impl FnOnce(&mut View, f32, f32)) {
     change(&mut ws.view, x_frac, nyquist);
     if ws.view != before {
         ws.view_changed = Some(Instant::now());
-        ws.notice = (ws.view.floor != before.floor).then(|| format!("{:.0} dB", ws.view.floor));
+        ws.notice = if ws.view.floor != before.floor {
+            Some(format!("{:.0} dB", ws.view.floor))
+        } else if ws.view.window_step != before.window_step {
+            let (ms, hz) = ws.view.window_spread();
+            Some(format!("{ms:.0} ms · {hz:.0} Hz"))
+        } else {
+            None
+        };
     }
 }
 
@@ -182,6 +196,17 @@ unsafe extern "system" fn window_proc(
             if !ws_ptr.is_null() {
                 let ws = unsafe { &mut *ws_ptr };
                 let (width, height) = ws.renderer.pixel_size();
+                let size = (width as usize, height as usize);
+                if size != ws.drawn_size {
+                    let changed = *ws.size_changed.get_or_insert_with(Instant::now);
+                    if ws.drawn_size.0 == 0 || changed.elapsed() >= RESIZE_SETTLE {
+                        ws.drawn_size = size;
+                        ws.size_changed = None;
+                    }
+                } else {
+                    ws.size_changed = None;
+                }
+                let (draw_w, draw_h) = ws.drawn_size;
 
                 let (mouse_in_client, paused, mx, my) = {
                     let guard = ws.state.lock().unwrap();
@@ -190,8 +215,8 @@ unsafe extern "system" fn window_proc(
                         guard.samples,
                         guard.stream_start,
                         guard.sample_rate,
-                        width as usize,
-                        height as usize,
+                        draw_w,
+                        draw_h,
                         ws.view,
                     );
 
@@ -217,10 +242,17 @@ unsafe extern "system" fn window_proc(
                 } else {
                     String::new()
                 };
-                if ws.engine.compose() {
-                    if let Err(error) = ws.renderer.upload(&ws.engine.image, width, height) {
+                if ws.engine.compose() || ws.shown_size != size {
+                    let result = if ws.drawn_size == size {
+                        ws.renderer.upload(&ws.engine.image, width, height)
+                    } else {
+                        let scaled = resample::resize(&ws.engine.image, draw_w, draw_h, size.0, size.1);
+                        ws.renderer.upload(&scaled, width, height)
+                    };
+                    if let Err(error) = result {
                         eprintln!("Upload error: {error:?}");
                     }
+                    ws.shown_size = size;
                 }
                 let mut labels = range_labels(ws, width, height);
                 if mouse_in_client && !ws.show_help {
@@ -230,20 +262,10 @@ unsafe extern "system" fn window_proc(
                         y: my as f32 - 6.0,
                         anchor: (0.0, 0.0),
                         opacity: 1.0,
-                        panel: false,
-                    });
+                                });
                 }
-                if ws.show_help {
-                    labels.push(Label {
-                        text: HELP.to_string(),
-                        x: width as f32 / 2.0,
-                        y: height as f32 / 2.0,
-                        anchor: (0.5, 0.5),
-                        opacity: 1.0,
-                        panel: true,
-                    });
-                }
-                if let Err(error) = ws.renderer.paint(&labels) {
+                let help = ws.show_help.then(help_rows);
+                if let Err(error) = ws.renderer.paint(&labels, help.as_deref()) {
                     eprintln!("Render error: {error:?}");
                 }
 
@@ -423,6 +445,8 @@ unsafe extern "system" fn window_proc(
                     }
                 }
                 VK_L => change_view(hwnd, |view, _, nyquist| view.set_log(!view.log, nyquist)),
+                VK_OEM_4 => change_view(hwnd, |view, _, _| view.shift_window(-1)),
+                VK_OEM_6 => change_view(hwnd, |view, _, _| view.shift_window(1)),
                 VK_M => {
                     let ws_ptr =
                         unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
@@ -656,7 +680,18 @@ struct WindowState {
     /// such as brightness or the audio source.
     notice: Option<String>,
     show_help: bool,
+    /// Size the picture is drawn at. While the window is being resized it
+    /// keeps the old size and is shown resampled, and is drawn again once
+    /// the size has held still.
+    drawn_size: (usize, usize),
+    size_changed: Option<Instant>,
+    /// The size last uploaded, to know when the resampled picture is stale.
+    shown_size: (usize, usize),
 }
+
+/// How long the window size must hold still before the picture is drawn at
+/// it.
+const RESIZE_SETTLE: Duration = Duration::from_millis(150);
 
 fn run_app() -> ResultAny {
     unsafe {
@@ -690,6 +725,9 @@ fn run_app() -> ResultAny {
             view_changed: None,
             notice: None,
             show_help: false,
+            drawn_size: (0, 0),
+            size_changed: None,
+            shown_size: (0, 0),
         });
         window.set_user_data(Box::into_raw(ws) as isize);
 

@@ -21,6 +21,7 @@ pub struct D2DRenderer {
     dwrite_factory: IDWriteFactory,
     text_format: IDWriteTextFormat,
     help_format: IDWriteTextFormat,
+    key_format: IDWriteTextFormat,
     white_brush: ID2D1SolidColorBrush,
     shadow_brush: ID2D1SolidColorBrush,
 }
@@ -88,8 +89,15 @@ impl D2DRenderer {
                 14.0,
                 w!("en-us"),
             )?;
-            // Keys and what they do line up in two columns.
-            help_format.SetIncrementalTabStop(96.0)?;
+            let key_format = dwrite_factory.CreateTextFormat(
+                w!("Segoe UI"),
+                None,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                12.0,
+                w!("en-us"),
+            )?;
 
             Ok(Self {
                 render_target,
@@ -97,6 +105,7 @@ impl D2DRenderer {
                 dwrite_factory,
                 text_format,
                 help_format,
+                key_format,
                 white_brush,
                 shadow_brush,
             })
@@ -141,7 +150,8 @@ impl D2DRenderer {
         Ok(())
     }
 
-    pub fn paint(&self, labels: &[Label]) -> ResultAny {
+    /// Draws the picture, then `labels`, then `help` centered if given.
+    pub fn paint(&self, labels: &[Label], help: Option<&[HelpRow]>) -> ResultAny {
         unsafe {
             self.render_target.BeginDraw();
 
@@ -168,6 +178,9 @@ impl D2DRenderer {
             for label in labels {
                 self.draw_label(label, dpi_x / 96.0, dpi_y / 96.0);
             }
+            if let Some(rows) = help {
+                self.draw_help(rows);
+            }
 
             self.render_target.EndDraw(None, None)?;
         }
@@ -177,14 +190,9 @@ impl D2DRenderer {
     unsafe fn draw_label(&self, label: &Label, scale_x: f32, scale_y: f32) {
         unsafe {
             let wide: Vec<u16> = label.text.encode_utf16().collect();
-            let format = if label.panel {
-                &self.help_format
-            } else {
-                &self.text_format
-            };
             let Ok(layout) = self
                 .dwrite_factory
-                .CreateTextLayout(&wide, format, 2000.0, 2000.0)
+                .CreateTextLayout(&wide, &self.text_format, 2000.0, 2000.0)
             else {
                 return;
             };
@@ -195,31 +203,14 @@ impl D2DRenderer {
             let x = (label.x / scale_x - label.anchor.0 * metrics.width).round();
             let y = (label.y / scale_y - label.anchor.1 * metrics.height).round();
 
-            self.shadow_brush.SetOpacity(label.opacity * if label.panel { 0.8 } else { 1.0 });
+            self.shadow_brush.SetOpacity(label.opacity);
             self.white_brush.SetOpacity(label.opacity);
-            if label.panel {
-                let pad = 16.0;
-                self.render_target.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: x - pad,
-                            top: y - pad,
-                            right: x + metrics.width + pad,
-                            bottom: y + metrics.height + pad,
-                        },
-                        radiusX: 8.0,
-                        radiusY: 8.0,
-                    },
-                    &self.shadow_brush,
-                );
-            } else {
-                self.render_target.DrawTextLayout(
-                    windows_numerics::Vector2 { X: x + 1.0, Y: y + 1.0 },
-                    &layout,
-                    &self.shadow_brush,
-                    D2D1_DRAW_TEXT_OPTIONS_NONE,
-                );
-            }
+            self.render_target.DrawTextLayout(
+                windows_numerics::Vector2 { X: x + 1.0, Y: y + 1.0 },
+                &layout,
+                &self.shadow_brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
             self.render_target.DrawTextLayout(
                 windows_numerics::Vector2 { X: x, Y: y },
                 &layout,
@@ -228,6 +219,168 @@ impl D2DRenderer {
             );
         }
     }
+
+    unsafe fn layout(&self, text: &str, format: &IDWriteTextFormat) -> Option<(IDWriteTextLayout, f32, f32)> {
+        unsafe {
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            let layout = self.dwrite_factory.CreateTextLayout(&wide, format, 2000.0, 2000.0).ok()?;
+            let mut m = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut m).ok()?;
+            Some((layout, m.width, m.height))
+        }
+    }
+
+    fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
+        D2D_RECT_F { left, top, right, bottom }
+    }
+
+    /// Width of one input's symbol.
+    unsafe fn input_width(&self, input: &Input) -> f32 {
+        unsafe {
+            match input {
+                Input::Key(k) => self.layout(k, &self.key_format).map_or(0.0, |l| l.1) + 2.0 * KEY_PAD,
+                Input::Drag => self.layout("drag", &self.key_format).map_or(0.0, |l| l.1),
+                Input::Wheel | Input::LeftButton | Input::RightButton => MOUSE_W,
+            }
+        }
+    }
+
+    /// Draws one input's symbol with its left edge at x, centered on y.
+    unsafe fn draw_input(&self, input: &Input, x: f32, y: f32) {
+        unsafe {
+            let rt = &self.render_target;
+            let b = &self.white_brush;
+            let at = |x: f32, y: f32| windows_numerics::Vector2 { X: x, Y: y };
+            match input {
+                Input::Key(k) => {
+                    let Some((layout, w, h)) = self.layout(k, &self.key_format) else {
+                        return;
+                    };
+                    let cap = D2D1_ROUNDED_RECT {
+                        rect: Self::rect(x + 0.5, y - KEY_H / 2.0 + 0.5, x + w + 2.0 * KEY_PAD - 0.5, y + KEY_H / 2.0 - 0.5),
+                        radiusX: 4.0,
+                        radiusY: 4.0,
+                    };
+                    b.SetOpacity(0.12);
+                    rt.FillRoundedRectangle(&cap, b);
+                    b.SetOpacity(0.45);
+                    rt.DrawRoundedRectangle(&cap, b, 1.0, None);
+                    b.SetOpacity(1.0);
+                    rt.DrawTextLayout(at(x + KEY_PAD, (y - h / 2.0).round()), &layout, b, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                }
+                Input::Drag => {
+                    let Some((layout, _, h)) = self.layout("drag", &self.key_format) else {
+                        return;
+                    };
+                    b.SetOpacity(0.68);
+                    rt.DrawTextLayout(at(x, (y - h / 2.0).round()), &layout, b, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                }
+                Input::Wheel | Input::LeftButton | Input::RightButton => {
+                    // A mouse seen from above, with the part that acts lit.
+                    let (top, bottom) = (y - MOUSE_H / 2.0, y + MOUSE_H / 2.0);
+                    let (left, right) = (x + 0.5, x + MOUSE_W - 0.5);
+                    let mid = (left + right) / 2.0;
+                    let split = top + MOUSE_H * 0.42;
+                    b.SetOpacity(1.0);
+                    match input {
+                        Input::LeftButton => rt.FillRectangle(&Self::rect(left + 2.0, top + 2.5, mid - 0.5, split), b),
+                        Input::RightButton => rt.FillRectangle(&Self::rect(mid + 0.5, top + 2.5, right - 2.0, split), b),
+                        _ => rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: Self::rect(mid - 1.5, top + 3.5, mid + 1.5, top + 9.5),
+                                radiusX: 1.5,
+                                radiusY: 1.5,
+                            },
+                            b,
+                        ),
+                    }
+                    b.SetOpacity(0.7);
+                    rt.DrawRoundedRectangle(
+                        &D2D1_ROUNDED_RECT { rect: Self::rect(left, top, right, bottom), radiusX: 6.0, radiusY: 7.0 },
+                        b,
+                        1.0,
+                        None,
+                    );
+                    rt.DrawLine(at(left, split), at(right, split), b, 1.0, None);
+                    if !matches!(input, Input::Wheel) {
+                        rt.DrawLine(at(mid, top), at(mid, split), b, 1.0, None);
+                    }
+                }
+            }
+            b.SetOpacity(1.0);
+        }
+    }
+
+    /// The help panel: what to press in symbols, then what it does, dimmer.
+    unsafe fn draw_help(&self, rows: &[HelpRow]) {
+        unsafe {
+            let size = self.render_target.GetSize();
+            let inputs_w = |row: &HelpRow| {
+                row.inputs.iter().map(|i| self.input_width(i)).sum::<f32>()
+                    + CHIP_GAP * row.inputs.len().saturating_sub(1) as f32
+            };
+            let col = rows.iter().map(inputs_w).fold(0.0, f32::max);
+            let texts: Vec<_> = rows.iter().map(|r| self.layout(r.text, &self.help_format)).collect();
+            let text_w = texts.iter().flatten().map(|l| l.1).fold(0.0, f32::max);
+            let width = col + COLUMN_GAP + text_w;
+            let height = ROW_H * rows.len() as f32;
+            let x0 = ((size.width - width) / 2.0).round();
+            let y0 = ((size.height - height) / 2.0).round();
+            self.shadow_brush.SetOpacity(0.82);
+            self.render_target.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: Self::rect(x0 - PANEL_PAD, y0 - PANEL_PAD, x0 + width + PANEL_PAD, y0 + height + PANEL_PAD),
+                    radiusX: 10.0,
+                    radiusY: 10.0,
+                },
+                &self.shadow_brush,
+            );
+            for (i, row) in rows.iter().enumerate() {
+                let y = y0 + ROW_H * (i as f32 + 0.5);
+                // Inputs sit right-aligned against the descriptions.
+                let mut x = x0 + col - inputs_w(row);
+                for input in &row.inputs {
+                    self.draw_input(input, x, y);
+                    x += self.input_width(input) + CHIP_GAP;
+                }
+                if let Some((layout, _, h)) = &texts[i] {
+                    self.white_brush.SetOpacity(0.68);
+                    self.render_target.DrawTextLayout(
+                        windows_numerics::Vector2 { X: x0 + col + COLUMN_GAP, Y: (y - h / 2.0).round() },
+                        layout,
+                        &self.white_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    );
+                    self.white_brush.SetOpacity(1.0);
+                }
+            }
+        }
+    }
+}
+
+const KEY_PAD: f32 = 6.0;
+const KEY_H: f32 = 20.0;
+const MOUSE_W: f32 = 14.0;
+const MOUSE_H: f32 = 20.0;
+const CHIP_GAP: f32 = 5.0;
+const COLUMN_GAP: f32 = 16.0;
+const ROW_H: f32 = 28.0;
+const PANEL_PAD: f32 = 18.0;
+
+/// Something to press, shown as a symbol.
+pub enum Input {
+    Key(&'static str),
+    Wheel,
+    LeftButton,
+    RightButton,
+    /// Moving the mouse while holding the button before it.
+    Drag,
+}
+
+/// One line of the help panel.
+pub struct HelpRow {
+    pub inputs: Vec<Input>,
+    pub text: &'static str,
 }
 
 /// Text over the spectrogram, placed in physical pixels.
@@ -238,8 +391,6 @@ pub struct Label {
     /// Which point of the text sits at (x, y), as fractions of its size.
     pub anchor: (f32, f32),
     pub opacity: f32,
-    /// Drawn on a dark panel instead of with a shadow.
-    pub panel: bool,
 }
 
 // use std::{ffi::CStr, mem::ManuallyDrop, ptr::null_mut};

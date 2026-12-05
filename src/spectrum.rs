@@ -217,11 +217,12 @@ pub fn analyze(
             }
             answers[t] = (energy, dk, dt);
         }
-        if total < MIN_ENERGY {
+        // An answer outside the window's reach is a sound the window only
+        // grazes with its edge, which leaks. Frames that hold that sound
+        // measure it properly, so this one leaves it out.
+        if total < MIN_ENERGY || !valid {
             continue;
         }
-        // Where the answers make no sense, the energy stays where it was
-        // measured, as wide as the window sees it.
         let (mut mk, mut mt, mut sf, mut st) = (0.0, 0.0, 1.0, 1.0);
         if valid {
             for &(e, dk, dt) in &answers {

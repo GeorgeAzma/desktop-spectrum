@@ -14,6 +14,7 @@ Visualize live spectrogram from desktop audio
 - `SHIFT_SCROLL` move along frequencies
 - `CTRL_SCROLL` zoom time
 - `ALT_SCROLL` brightness
+- `[` `]` shorter or longer window: sharper in time or in frequency
 - `RMB` click to reset view
 - `L` log frequency scale
 - `M` microphone or desktop audio
