@@ -17,7 +17,10 @@ use crate::ResultAny;
 pub struct D2DRenderer {
     render_target: ID2D1HwndRenderTarget,
     /// The spectrogram at the target's pixel size, drawn without scaling.
+    /// Its rows are a ring: row `top` is shown at the top and lower rows
+    /// below it, wrapping, so scrolling uploads only the new rows.
     bitmap: Option<(ID2D1Bitmap, u32, u32)>,
+    top: u32,
     dwrite_factory: IDWriteFactory,
     text_format: IDWriteTextFormat,
     help_format: IDWriteTextFormat,
@@ -102,6 +105,7 @@ impl D2DRenderer {
             Ok(Self {
                 render_target,
                 bitmap: None,
+                top: 0,
                 dwrite_factory,
                 text_format,
                 help_format,
@@ -125,9 +129,11 @@ impl D2DRenderer {
         (size.width, size.height)
     }
 
-    /// Uploads a BGRA image the size of the target.
-    pub fn upload(&mut self, pixels: &[u8], width: u32, height: u32) -> ResultAny {
+    /// Uploads `rows` of a BGRA image the size of the target, whose rows are
+    /// a ring with `top` shown at the top. A new size uploads every row.
+    pub fn upload(&mut self, pixels: &[u8], width: u32, height: u32, rows: &[std::ops::Range<usize>], top: usize) -> ResultAny {
         unsafe {
+            let mut all = false;
             if !matches!(self.bitmap, Some((_, w, h)) if w == width && h == height) {
                 let mut dpi_x = 0.0f32;
                 let mut dpi_y = 0.0f32;
@@ -143,9 +149,20 @@ impl D2DRenderer {
                 let size = D2D_SIZE_U { width, height };
                 let bitmap = self.render_target.CreateBitmap(size, None, 0, &props)?;
                 self.bitmap = Some((bitmap, width, height));
+                all = true;
             }
             let (bitmap, _, _) = self.bitmap.as_ref().unwrap();
-            bitmap.CopyFromMemory(None, pixels.as_ptr() as *const c_void, width * 4)?;
+            let stride = width as usize * 4;
+            let whole = [0..height as usize];
+            for r in if all { &whole[..] } else { rows } {
+                let r = r.start.min(height as usize)..r.end.min(height as usize);
+                if r.is_empty() {
+                    continue;
+                }
+                let rect = D2D_RECT_U { left: 0, top: r.start as u32, right: width, bottom: r.end as u32 };
+                bitmap.CopyFromMemory(Some(&rect), pixels[r.start * stride..].as_ptr() as *const c_void, stride as u32)?;
+            }
+            self.top = top.min(height.saturating_sub(1) as usize) as u32;
         }
         Ok(())
     }
@@ -155,21 +172,29 @@ impl D2DRenderer {
         unsafe {
             self.render_target.BeginDraw();
 
-            if let Some((bitmap, _, _)) = &self.bitmap {
+            if let Some((bitmap, _, h)) = &self.bitmap {
                 // Same DPI as the target, so this is one texel per pixel.
+                // Each ring piece is flipped into place: row `top` at the
+                // top, the rows before it below, then the rest.
                 let size = bitmap.GetSize();
-                self.render_target.DrawBitmap(
-                    bitmap,
-                    Some(&D2D_RECT_F {
-                        left: 0.0,
-                        top: 0.0,
-                        right: size.width,
-                        bottom: size.height,
-                    }),
-                    1.0,
-                    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                    None,
-                );
+                let k = size.height / *h as f32;
+                let split = (self.top + 1) as f32 * k;
+                for (from, to, offset) in [(0.0, split, split), (split, size.height, split + size.height)] {
+                    if to <= from {
+                        continue;
+                    }
+                    let rect = D2D_RECT_F { left: 0.0, top: from, right: size.width, bottom: to };
+                    let flip = windows_numerics::Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: -1.0, M31: 0.0, M32: offset };
+                    self.render_target.SetTransform(&flip);
+                    self.render_target.DrawBitmap(
+                        bitmap,
+                        Some(&rect),
+                        1.0,
+                        D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                        Some(&rect),
+                    );
+                }
+                self.render_target.SetTransform(&windows_numerics::Matrix3x2::identity());
             }
 
             let mut dpi_x = 0.0f32;

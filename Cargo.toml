@@ -34,3 +34,7 @@ windows = { version = "0.62.2", features = [
     "Win32_Security",
     "Win32_Graphics_Dwm",
 ] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

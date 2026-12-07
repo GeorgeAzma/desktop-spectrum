@@ -148,6 +148,26 @@ fn range_labels(ws: &WindowState, width: u32, height: u32) -> Vec<Label> {
     .collect()
 }
 
+/// The cursor relative to the window's top left, in physical pixels.
+fn cursor_in_window(hwnd: HWND) -> (i32, i32) {
+    let mut screen_cursor = POINT::default();
+    unsafe { GetPhysicalCursorPos(&mut screen_cursor).ok() };
+    let mut window_rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut window_rect).ok() };
+    (screen_cursor.x - window_rect.left, screen_cursor.y - window_rect.top)
+}
+
+/// Whether the next frame could look different from the last one painted
+/// without anything telling the window so: analysis still running, labels
+/// fading, a resize settling or the cursor moving. Audio and input paint
+/// by themselves.
+fn needs_frame(hwnd: HWND, ws: &WindowState) -> bool {
+    ws.engine.busy()
+        || ws.view_changed.is_some()
+        || ws.size_changed.is_some()
+        || cursor_in_window(hwnd) != ws.painted_cursor
+}
+
 /// Applies a change to the view and labels the new range.
 fn change_view(hwnd: HWND, change: impl FnOnce(&mut View, f32, f32)) {
     let ws_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
@@ -164,6 +184,7 @@ fn change_view(hwnd: HWND, change: impl FnOnce(&mut View, f32, f32)) {
     let before = ws.view;
     change(&mut ws.view, x_frac, nyquist);
     if ws.view != before {
+        let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
         ws.view_changed = Some(Instant::now());
         ws.notice = if ws.view.floor != before.floor {
             Some(format!("{:.0} dB", ws.view.floor))
@@ -220,12 +241,8 @@ unsafe extern "system" fn window_proc(
                         ws.view,
                     );
 
-                    let mut screen_cursor = POINT::default();
-                    unsafe { GetPhysicalCursorPos(&mut screen_cursor).ok() };
-                    let mut window_rect = RECT::default();
-                    unsafe { GetWindowRect(hwnd, &mut window_rect).ok() };
-                    let cx = screen_cursor.x - window_rect.left;
-                    let cy = screen_cursor.y - window_rect.top;
+                    let (cx, cy) = cursor_in_window(hwnd);
+                    ws.painted_cursor = (cx, cy);
                     let mouse_in_client =
                         cx >= 0 && cx < width as i32 && cy >= 0 && cy < height as i32;
                     (
@@ -242,12 +259,19 @@ unsafe extern "system" fn window_proc(
                 } else {
                     String::new()
                 };
-                if ws.engine.compose() || ws.shown_size != size {
+                let changed = ws.engine.compose();
+                if !changed.is_empty() || ws.shown_size != size {
                     let result = if ws.drawn_size == size {
-                        ws.renderer.upload(&ws.engine.image, width, height)
+                        let top = ws.engine.top_slot();
+                        ws.renderer.upload(&ws.engine.image, width, height, &changed, top)
                     } else {
-                        let scaled = resample::resize(&ws.engine.image, draw_w, draw_h, size.0, size.1);
-                        ws.renderer.upload(&scaled, width, height)
+                        // Shown newest row first, so the ring starts at the
+                        // bottom row and runs upward.
+                        let shown = ws.engine.display_image();
+                        let scaled = resample::resize(&shown, draw_w, draw_h, size.0, size.1);
+                        let stride = size.0 * 4;
+                        let ring: Vec<u8> = scaled.chunks_exact(stride).rev().flatten().copied().collect();
+                        ws.renderer.upload(&ring, width, height, &[0..size.1], size.1.saturating_sub(1))
                     };
                     if let Err(error) = result {
                         eprintln!("Upload error: {error:?}");
@@ -255,6 +279,10 @@ unsafe extern "system" fn window_proc(
                     ws.shown_size = size;
                 }
                 let mut labels = range_labels(ws, width, height);
+                if labels.is_empty() {
+                    // Faded out; nothing left to animate.
+                    ws.view_changed = None;
+                }
                 if mouse_in_client && !ws.show_help {
                     labels.push(Label {
                         text,
@@ -430,6 +458,7 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_KEYDOWN => {
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
             match VIRTUAL_KEY(wparam.0 as u16) {
                 VK_ESCAPE => {
                     unsafe { PostQuitMessage(0) };
@@ -512,6 +541,7 @@ unsafe extern "system" fn window_proc(
                         eprintln!("Resize error: {error:?}");
                     }
                 }
+                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
             }
             LRESULT(0)
         }
@@ -687,6 +717,8 @@ struct WindowState {
     size_changed: Option<Instant>,
     /// The size last uploaded, to know when the resampled picture is stale.
     shown_size: (usize, usize),
+    /// Where the cursor was at the last paint, relative to the window.
+    painted_cursor: (i32, i32),
 }
 
 /// How long the window size must hold still before the picture is drawn at
@@ -728,6 +760,7 @@ fn run_app() -> ResultAny {
             drawn_size: (0, 0),
             size_changed: None,
             shown_size: (0, 0),
+            painted_cursor: (i32::MIN, i32::MIN),
         });
         window.set_user_data(Box::into_raw(ws) as isize);
 
@@ -743,7 +776,10 @@ fn run_app() -> ResultAny {
         while window.handle_events() {
             let now = Instant::now();
             if now >= next_frame {
-                let _ = InvalidateRect(Some(window.hwnd()), None, false);
+                let ws = &*(window.user_data() as *const WindowState);
+                if needs_frame(window.hwnd(), ws) {
+                    let _ = InvalidateRect(Some(window.hwnd()), None, false);
+                }
 
                 // Keep UI-only updates responsive at the target display rate.
                 // The spectrogram image is redrawn only when a frame arrives

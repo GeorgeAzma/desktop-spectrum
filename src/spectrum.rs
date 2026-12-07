@@ -170,13 +170,23 @@ pub fn analyze(
 
     // Two real signals go through one complex FFT: a + ib. Their spectra
     // separate by symmetry, halving the work.
-    let windows: Vec<&Vec<f32>> = win.tapers.iter().flatten().collect();
-    for pair in (0..windows.len()).step_by(2) {
-        let a = windows[pair];
-        let b = windows.get(pair + 1);
-        for i in 0..n {
-            let im = b.map_or(0.0, |b| frame[i] * b[i]);
-            ws.z[i] = Complex::new(frame[i] * a[i], im);
+    let window = |w: usize| &win.tapers[w / 3][w % 3];
+    let count_windows = TAPERS * 3;
+    for pair in (0..count_windows).step_by(2) {
+        let a = &window(pair)[..n];
+        let b = (pair + 1 < count_windows).then(|| &window(pair + 1)[..n]);
+        let frame = &frame[..n];
+        match b {
+            Some(b) => {
+                for (((z, &x), &wa), &wb) in ws.z.iter_mut().zip(frame).zip(a).zip(b) {
+                    *z = Complex::new(x * wa, x * wb);
+                }
+            }
+            None => {
+                for ((z, &x), &wa) in ws.z.iter_mut().zip(frame).zip(a) {
+                    *z = Complex::new(x * wa, 0.0);
+                }
+            }
         }
         win.fft.process_with_scratch(&mut ws.z, &mut ws.scratch);
         for (j, k) in bins.clone().enumerate() {
