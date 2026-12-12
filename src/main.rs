@@ -8,7 +8,7 @@ use std::{
 };
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-    Graphics::Gdi::{InvalidateRect, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, ValidateRect},
+    Graphics::Gdi::{InvalidateRect, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, UpdateWindow, ValidateRect},
     Media::Audio::{
         AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
         IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
@@ -34,7 +34,12 @@ use window::Window;
 
 pub type ResultAny<T = ()> = color_eyre::Result<T>;
 
-const UI_FPS: u32 = 360;
+/// How far the shown moment trails the newest audio, in seconds. Audio
+/// comes in packets about 10 ms apart; trailing a little more lets the
+/// picture scroll at an even pace between them instead of jumping.
+const LAG: f64 = 0.03;
+/// How fast, per second, the scroll speed corrects drift from `LAG`.
+const LAG_GAIN: f64 = 3.0;
 const WM_FFT_READY: u32 = WM_APP + 1;
 /// How far from the cursor, in pixels, the readout looks for a line.
 const SNAP_PX: f32 = 10.0;
@@ -163,9 +168,28 @@ fn cursor_in_window(hwnd: HWND) -> (i32, i32) {
 /// by themselves.
 fn needs_frame(hwnd: HWND, ws: &WindowState) -> bool {
     ws.engine.busy()
+        || ws.shown_at < ws.seen_samples as f64
         || ws.view_changed.is_some()
         || ws.size_changed.is_some()
         || cursor_in_window(hwnd) != ws.painted_cursor
+}
+
+/// Moves the shown moment on by the time since the last paint, at the
+/// audio's pace, steering it toward `LAG` behind the newest sample.
+fn advance_clock(shown_at: &mut f64, clock: &mut Instant, samples: u64, sample_rate: u32) {
+    let now = Instant::now();
+    let dt = now.duration_since(*clock).as_secs_f64();
+    *clock = now;
+    let (total, sr) = (samples as f64, sample_rate as f64);
+    let lag = total - *shown_at;
+    if !(0.0..=raster::MAX_LAG as f64 * sr).contains(&lag) {
+        // Fell too far behind, or the history restarted.
+        *shown_at = (total - LAG * sr).max(0.0);
+    } else {
+        // Without new audio this still reaches the newest sample soon,
+        // since the correction is a small part of the pace.
+        *shown_at = (*shown_at + dt * (sr + LAG_GAIN * (lag - LAG * sr))).min(total);
+    }
 }
 
 /// Applies a change to the view and labels the new range.
@@ -231,6 +255,9 @@ unsafe extern "system" fn window_proc(
 
                 let (mouse_in_client, paused, mx, my) = {
                     let guard = ws.state.lock().unwrap();
+                    let (samples, sample_rate) = (guard.samples, guard.sample_rate);
+                    advance_clock(&mut ws.shown_at, &mut ws.shown_clock, samples, sample_rate);
+                    ws.seen_samples = samples;
                     ws.engine.pull(
                         &guard.audio,
                         guard.samples,
@@ -254,6 +281,7 @@ unsafe extern "system" fn window_proc(
                 }; // mutex released here
 
                 ws.engine.update();
+                ws.engine.show(ws.shown_at as i64);
                 let text = if mouse_in_client && width > 0 {
                     readout(ws, paused, mx, my, width)
                 } else {
@@ -262,8 +290,8 @@ unsafe extern "system" fn window_proc(
                 let changed = ws.engine.compose();
                 if !changed.is_empty() || ws.shown_size != size {
                     let result = if ws.drawn_size == size {
-                        let top = ws.engine.top_slot();
-                        ws.renderer.upload(&ws.engine.image, width, height, &changed, top)
+                        let rows = ws.engine.image.len() / 4 / size.0.max(1);
+                        ws.renderer.upload(&ws.engine.image, width, rows as u32, &changed)
                     } else {
                         // Shown newest row first, so the ring starts at the
                         // bottom row and runs upward.
@@ -271,12 +299,17 @@ unsafe extern "system" fn window_proc(
                         let scaled = resample::resize(&shown, draw_w, draw_h, size.0, size.1);
                         let stride = size.0 * 4;
                         let ring: Vec<u8> = scaled.chunks_exact(stride).rev().flatten().copied().collect();
-                        ws.renderer.upload(&ring, width, height, &[0..size.1], size.1.saturating_sub(1))
+                        ws.renderer.upload(&ring, width, height, &[0..size.1])
                     };
                     if let Err(error) = result {
                         eprintln!("Upload error: {error:?}");
                     }
                     ws.shown_size = size;
+                }
+                if ws.drawn_size == size {
+                    ws.renderer.show(ws.engine.top_slot(), ws.engine.visible_rows());
+                } else {
+                    ws.renderer.show(size.1.saturating_sub(1), size.1);
                 }
                 let mut labels = range_labels(ws, width, height);
                 if labels.is_empty() {
@@ -719,6 +752,12 @@ struct WindowState {
     shown_size: (usize, usize),
     /// Where the cursor was at the last paint, relative to the window.
     painted_cursor: (i32, i32),
+    /// Sample shown at the top, trailing the newest by about `LAG`, and
+    /// when it was last moved on.
+    shown_at: f64,
+    shown_clock: Instant,
+    /// Samples captured as of the last paint.
+    seen_samples: u64,
 }
 
 /// How long the window size must hold still before the picture is drawn at
@@ -761,6 +800,9 @@ fn run_app() -> ResultAny {
             size_changed: None,
             shown_size: (0, 0),
             painted_cursor: (i32::MIN, i32::MIN),
+            shown_at: 0.0,
+            shown_clock: Instant::now(),
+            seen_samples: 0,
         });
         window.set_user_data(Box::into_raw(ws) as isize);
 
@@ -770,29 +812,27 @@ fn run_app() -> ResultAny {
             }
         });
 
-        let frame_period = Duration::from_nanos(1_000_000_000 / UI_FPS as u64);
-        let mut next_frame = Instant::now();
-
+        // Painting waits for the display's refresh, which paces the loop
+        // while something moves; this caps it where that wait doesn't
+        // happen, as when the window is hidden.
+        let min_period = Duration::from_millis(4);
+        let mut last_frame = Instant::now();
         while window.handle_events() {
-            let now = Instant::now();
-            if now >= next_frame {
-                let ws = &*(window.user_data() as *const WindowState);
-                if needs_frame(window.hwnd(), ws) {
-                    let _ = InvalidateRect(Some(window.hwnd()), None, false);
+            let ws = &*(window.user_data() as *const WindowState);
+            let hwnd = window.hwnd();
+            if !IsIconic(hwnd).as_bool() && needs_frame(hwnd, ws) {
+                let since = last_frame.elapsed();
+                if since < min_period {
+                    window.wait_for_events(min_period - since);
+                    continue;
                 }
-
-                // Keep UI-only updates responsive at the target display rate.
-                // The spectrogram image is redrawn only when a frame arrives
-                // or the window changes size.
-                next_frame += frame_period;
-                if next_frame <= now {
-                    // Do not accumulate lateness after a blocked or slow frame.
-                    next_frame = now + frame_period;
-                }
+                last_frame = Instant::now();
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                let _ = UpdateWindow(hwnd);
             } else {
-                // Wake immediately for input, but otherwise wait until the next
-                // frame deadline instead of polling at maximum speed.
-                window.wait_for_events(next_frame - now);
+                // Wake at once for input or audio; otherwise check now and
+                // then for the cursor leaving.
+                window.wait_for_events(Duration::from_millis(15));
             }
         }
     }
@@ -831,6 +871,9 @@ fn run_unthrottled() {
 fn main() -> color_eyre::Result<()> {
     color_eyre::install()?;
     run_unthrottled();
+    // Sleeps last about a millisecond instead of 15.6, so audio packets are
+    // picked up as they come rather than in bursts.
+    unsafe { windows::Win32::Media::timeBeginPeriod(1) };
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).ok() };
     Ok(run_app()?)
 }

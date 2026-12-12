@@ -17,10 +17,11 @@ use crate::ResultAny;
 pub struct D2DRenderer {
     render_target: ID2D1HwndRenderTarget,
     /// The spectrogram at the target's pixel size, drawn without scaling.
-    /// Its rows are a ring: row `top` is shown at the top and lower rows
-    /// below it, wrapping, so scrolling uploads only the new rows.
+    /// Its rows are a ring: row `top` is shown at the top and `visible`
+    /// rows before it below, wrapping, so scrolling uploads only new rows.
     bitmap: Option<(ID2D1Bitmap, u32, u32)>,
     top: u32,
+    visible: u32,
     dwrite_factory: IDWriteFactory,
     text_format: IDWriteTextFormat,
     help_format: IDWriteTextFormat,
@@ -48,7 +49,8 @@ impl D2DRenderer {
             let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
                 hwnd,
                 pixelSize: size,
-                presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+                // Wait for the display refresh: frames at its pace scroll evenly.
+                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
 
             let render_target = factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)?;
@@ -106,6 +108,7 @@ impl D2DRenderer {
                 render_target,
                 bitmap: None,
                 top: 0,
+                visible: 0,
                 dwrite_factory,
                 text_format,
                 help_format,
@@ -129,9 +132,9 @@ impl D2DRenderer {
         (size.width, size.height)
     }
 
-    /// Uploads `rows` of a BGRA image the size of the target, whose rows are
-    /// a ring with `top` shown at the top. A new size uploads every row.
-    pub fn upload(&mut self, pixels: &[u8], width: u32, height: u32, rows: &[std::ops::Range<usize>], top: usize) -> ResultAny {
+    /// Uploads `rows` of a BGRA ring image as wide as the target. A new size
+    /// uploads every row.
+    pub fn upload(&mut self, pixels: &[u8], width: u32, height: u32, rows: &[std::ops::Range<usize>]) -> ResultAny {
         unsafe {
             let mut all = false;
             if !matches!(self.bitmap, Some((_, w, h)) if w == width && h == height) {
@@ -162,9 +165,14 @@ impl D2DRenderer {
                 let rect = D2D_RECT_U { left: 0, top: r.start as u32, right: width, bottom: r.end as u32 };
                 bitmap.CopyFromMemory(Some(&rect), pixels[r.start * stride..].as_ptr() as *const c_void, stride as u32)?;
             }
-            self.top = top.min(height.saturating_sub(1) as usize) as u32;
         }
         Ok(())
+    }
+
+    /// Shows ring row `top` at the top and the `visible` rows before it.
+    pub fn show(&mut self, top: usize, visible: usize) {
+        self.top = top as u32;
+        self.visible = visible as u32;
     }
 
     /// Draws the picture, then `labels`, then `help` centered if given.
@@ -178,8 +186,13 @@ impl D2DRenderer {
                 // top, the rows before it below, then the rest.
                 let size = bitmap.GetSize();
                 let k = size.height / *h as f32;
-                let split = (self.top + 1) as f32 * k;
-                for (from, to, offset) in [(0.0, split, split), (split, size.height, split + size.height)] {
+                let top = self.top.min(h - 1);
+                let visible = self.visible.min(*h);
+                let split = (top + 1) as f32 * k;
+                // Rows top down to 0, then from the end of the ring.
+                let a = (top + 1).saturating_sub(visible) as f32 * k;
+                let b = (*h + top + 1).saturating_sub(visible).max(top + 1) as f32 * k;
+                for (from, to, offset) in [(a, split, split), (b, size.height, split + size.height)] {
                     if to <= from {
                         continue;
                     }

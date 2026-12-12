@@ -61,7 +61,12 @@ const LEVELS: usize = 11;
 const USABLE: f32 = 0.32;
 /// Analysis time per paint, so the window stays responsive while a new view
 /// is analyzed; the newest audio is done first.
-const BUDGET: Duration = Duration::from_millis(10);
+/// Short, so painting keeps pace with the display while a new view fills.
+const BUDGET: Duration = Duration::from_millis(4);
+/// Furthest the shown moment may trail the newest audio, in seconds. The
+/// grid keeps that much more history than the screen shows, so a picture
+/// that trails is still whole at the bottom.
+pub const MAX_LAG: f32 = 0.15;
 
 /// What part of the spectrum is on screen. Zooming and panning work in the
 /// axis's own units, so on a log axis every step is the same musical size.
@@ -616,6 +621,10 @@ pub struct Engine {
     /// Row holding the newest sample; shown at the top.
     now_row: i64,
     lut: Vec<[u8; 4]>,
+    /// Rows on screen; `height` adds rows for the shown moment to trail by.
+    visible: usize,
+    /// Newest row on screen, if not the newest analyzed.
+    shown_top: Option<i64>,
     /// The picture, BGRA, its rows in the same ring order as the grid:
     /// `top_slot` is the newest row.
     pub image: Vec<u8>,
@@ -690,6 +699,8 @@ impl Engine {
             now_row: -1,
             lut: (0..1024).map(|i| color(i as f32 / 1023.0)).collect(),
             image: Vec::new(),
+            visible: 0,
+            shown_top: None,
             full: true,
             dirty_rows: 0..0,
             window_shift: 0.0,
@@ -888,7 +899,7 @@ impl Engine {
         if self.key != Some(key) {
             self.key = Some(key);
             self.width = width;
-            self.height = height.max(1);
+            self.visible = height.max(1);
             self.redraw();
         } else {
             self.advance();
@@ -1145,6 +1156,10 @@ impl Engine {
 
     /// Draws every kept frame for the current view.
     fn redraw(&mut self) {
+        let sr = self.sample_rate.max(1) as f32;
+        self.row_samples = ((self.view.seconds * sr / self.visible.max(1) as f32).round() as i64).max(1);
+        let margin = (MAX_LAG * sr / self.row_samples as f32).ceil() as usize + 2;
+        self.height = self.visible.max(1) + margin;
         let (w, h) = (self.width, self.height);
         self.energy = vec![0.0; w * h];
         self.sharp = vec![0.0; w * h];
@@ -1156,8 +1171,6 @@ impl Engine {
         self.level = vec![0.0; w * h];
         self.image = vec![0; w * h * 4];
         self.full = true;
-        let sr = self.sample_rate.max(1) as f32;
-        self.row_samples = ((self.view.seconds * sr / h as f32).round() as i64).max(1);
         self.now_row = (self.samples - 1).div_euclid(self.row_samples);
         if w == 0 {
             return;
@@ -1309,8 +1322,24 @@ impl Engine {
         self.mark(first, last);
     }
 
+    /// Shows the picture up to sample `at`, as close as the kept rows allow.
+    pub fn show(&mut self, at: i64) {
+        self.shown_top = Some((at - 1).div_euclid(self.row_samples));
+    }
+
+    /// Newest row on screen.
+    fn top_row(&self) -> i64 {
+        let lowest = self.now_row - (self.height - self.visible.min(self.height)) as i64;
+        self.shown_top.map_or(self.now_row, |r| r.clamp(lowest, self.now_row))
+    }
+
+    /// Rows of the grid on screen.
+    pub fn visible_rows(&self) -> usize {
+        self.visible.min(self.height)
+    }
+
     fn row_at(&self, y: f32) -> i64 {
-        self.now_row - (y.max(0.0) as i64).min(self.height as i64 - 1)
+        self.top_row() - (y.max(0.0) as i64).min(self.visible_rows() as i64 - 1)
     }
 
     /// Level in dB of the pixel at (x, y).
@@ -1361,9 +1390,9 @@ impl Engine {
         Some((h / sh, 10.0 * (e / rows.len() as f32).log10()))
     }
 
-    /// Ring row of `image` that holds the newest moment.
+    /// Ring row of `image` shown at the top.
     pub fn top_slot(&self) -> usize {
-        if self.height == 0 { 0 } else { self.slot(self.now_row) / self.width.max(1) }
+        if self.height == 0 || self.width == 0 { 0 } else { self.slot(self.top_row()) / self.width }
     }
 
     /// Colors one row of the grid into `image`.
@@ -1408,12 +1437,13 @@ impl Engine {
         if a + n <= h { vec![a..a + n] } else { vec![a..h, 0..a + n - h] }
     }
 
-    /// The picture with the newest moment at the top.
+    /// The picture as shown: `visible_rows` rows, newest at the top.
     pub fn display_image(&self) -> Vec<u8> {
         let stride = self.width * 4;
         let mut out = Vec::with_capacity(self.image.len());
-        for y in 0..self.height {
-            let s = self.slot(self.now_row - y as i64) * 4;
+        let top = self.top_row();
+        for y in 0..self.visible_rows() {
+            let s = self.slot(top - y as i64) * 4;
             out.extend_from_slice(&self.image[s..s + stride]);
         }
         out
